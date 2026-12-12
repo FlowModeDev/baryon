@@ -1,0 +1,11 @@
+# Rescanning Historical Blocks
+
+When a new block is received, it is automatically checked for UTXOs that affect the balance. But in some circumstances, historical blocks may have to be rescanned for balance-affecting UTXOs. This can be required either because of data corruption in the wallet's database, or because an already-processed block contained a UTXO to an address managed by the wallet but the address was not registered when the block was originally parsed.
+
+Rescanning is faster, and the wallet history it reconstructs is more complete, if the client is started with the `--utxo-index` CLI flag. With this flag set, all transaction inputs (spending of UTXOs) are registered with a digest (40 bytes), and all announcements are registered with two b-field elements (a total of 16 bytes). So maintaining this UTXO index adds a bit to the size of the databases managed by the client.
+
+To rescan historical UTXOs, the CLI command `neptune-cli rescan` is provided, with four subcommands. For those that take a block range, the first block height is mandatory and the last is optional: if it is omitted, only the one block is rescanned.
+- `neptune-cli rescan announced <first> [last] [--address <address>]` to rescan the specified range of blocks for UTXOs with associated announcements for the given address (full or abbreviated) or, if none is given, for any key registered to the wallet. This command works on all clients, but is faster if the `--utxo-index` flag is set.
+- `neptune-cli rescan expected <first> [last]` to rescan the specified range of blocks for UTXOs matching expected incoming UTXOs. This command works on all clients, regardless of whether the `--utxo-index` is set.
+- `neptune-cli rescan outgoing` to rescan all monitored UTXOs for expenditures. This can be useful if a precise wallet history needs to be constructed. This command works on all clients, but without the `--utxo-index` flag, spent UTXOs are marked as spent without the information of when they were spent.
+- `neptune-cli rescan guesser-rewards <first> [last]` to rescan the specified range of blocks for blocks that were guessed by the client. This command works on all clients, regardless of whether the `--utxo-index` is set.

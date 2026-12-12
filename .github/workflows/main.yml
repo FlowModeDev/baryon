@@ -1,0 +1,106 @@
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+name: Rust
+
+jobs:
+  # Job 1: Lint & Format (Fast, Linux only)
+  fmt-clippy-docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          # This key is the "Common Ground" for all jobs in this file
+          shared-key: "workflow-cache"
+
+      - name: Check Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build Docs
+        run: cargo doc --no-deps --workspace --document-private-items
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  # Job 2: Multi-OS Tests & Builds
+  tests:
+    needs: fmt-clippy-docs # don't waste OS minutes if linting fails
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install stable Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "workflow-cache"
+          prefix-key: "v2-test-${{ matrix.os }}"
+
+      - name: Check Benches
+        run: cargo check --benches
+
+      # Nextest uses a filter expression (-E) for skipping tests.
+      - name: Run tests without benches
+        run: >
+          cargo nextest run
+          --retries 2
+          -E 'not (
+            test(mine_20_blocks_in_40_seconds) |
+            test(hash_rate_independent_of_tx_size) |
+            test(blocks_with_0_to_10_inputs_and_successors_are_valid) |
+            test(update_mutator_set_on_own_transaction_one_new_block_self_mined) |
+            test(update_mutator_set_on_own_transaction_two_new_blocks_from_peer) |
+            test(validate_donation_address) |
+            test(can_sync_from) |
+            test(can_sync_with_moving) |
+            test(verify_all_proof_servers_work) |
+            test(basic_sync) |
+            test(sync_with_validated_blocks) |
+            test(syncing_peers_complete_sync_from_each_other) |
+            test(alice_sends_to_bob_with_proof_collection_capability)
+          )'
+
+      - name: Run Sequential tests
+        run: >
+          cargo nextest run
+          --run-ignored all
+          --test-threads=1
+          --retries 3
+          -E 'test(can_resume_block_download_from_saved_incomplete_state) |
+              test(can_resume_block_download_from_saved_overcomplete_state) |
+              test(can_resume_sync_from_saved_state) |
+              test(update_mutator_set_on_own_transaction_one_new_block_self_mined) |
+              test(update_mutator_set_on_own_transaction_two_new_blocks_from_peer) |
+              test(validate_donation_address) |
+              test(basic_sync) |
+              test(sync_with_validated_blocks) |
+              test(syncing_peers_complete_sync_from_each_other) |
+              test(alice_sends_to_bob_with_proof_collection_capability)
+              '
+
+      # `--doc` cannot be mixed with other target option
+      - name: Run documentation tests
+        run: cargo test --doc

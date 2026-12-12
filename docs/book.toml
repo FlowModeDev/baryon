@@ -1,0 +1,8 @@
+[book]
+authors = ["Alan Szepieniec"]
+language = "en"
+src = "src"
+title = "Neptune Documentation"
+
+[output.html]
+mathjax-support = true
