@@ -1,4 +1,29 @@
-# Baryon
+<div align="center">
+
+<h1 align="center"><img src="docs/assets/banner.svg" width="100%" alt="Baryon: experimental proof-of-work node, a fork of Neptune Core v0.21.0"></h1>
+
+<br>
+
+<a href="#status"><img src="docs/assets/badge-network.svg" height="26" alt="Network: test only"></a>
+<a href="#status"><img src="docs/assets/badge-audit.svg" height="26" alt="Audit: none yet"></a>
+<a href="LICENSE"><img src="docs/assets/badge-licence.svg" height="26" alt="Licence: Apache-2.0"></a>
+<br>
+<a href="docs/design/randomx.md"><img src="docs/assets/badge-pow.svg" height="26" alt="Proof of work: RandomX"></a>
+<a href="docs/paper/baryon-technical-paper.md"><img src="docs/assets/badge-proofs.svg" height="26" alt="Proofs: STARK over Triton VM"></a>
+<a href="node/rust-toolchain.toml"><img src="docs/assets/badge-rust.svg" height="26" alt="Rust 1.100.1, pinned in node/rust-toolchain.toml"></a>
+
+<br>
+
+<a href="#status"><kbd>&nbsp;STATUS&nbsp;</kbd></a>&nbsp;
+<a href="#what-baryon-is"><kbd>&nbsp;WHAT&nbsp;IT&nbsp;IS&nbsp;</kbd></a>&nbsp;
+<a href="#how-it-works"><kbd>&nbsp;HOW&nbsp;IT&nbsp;WORKS&nbsp;</kbd></a>&nbsp;
+<a href="#quick-start"><kbd>&nbsp;QUICK&nbsp;START&nbsp;</kbd></a>&nbsp;
+<a href="#documentation"><kbd>&nbsp;DOCS&nbsp;</kbd></a>&nbsp;
+<a href="#security"><kbd>&nbsp;SECURITY&nbsp;</kbd></a>
+
+</div>
+
+<br>
 
 Baryon is an experimental proof-of-work cryptocurrency node. It is a fork of
 [Neptune Core](https://github.com/Neptune-Crypto/neptune-core), the reference
@@ -9,8 +34,9 @@ block validity are proven with STARK proofs over
 [Triton VM](https://github.com/TritonVM/triton-vm).
 Baryon changes the proof of work and the issuance rules.
 
-> **Status**
->
+## Status
+
+> [!WARNING]
 > - **Under development and unaudited.** The code it inherits states: "This
 >   software uses novel and untested cryptography"
 >   ([Neptune Core's README at v0.21.0](https://github.com/Neptune-Crypto/neptune-core/blob/v0.21.0/README.md)).
@@ -32,6 +58,8 @@ Baryon changes the proof of work and the issuance rules.
 >   sale of any kind.
 
 ## What Baryon is
+
+<img src="docs/assets/supply.svg" width="100%" alt="Issuance at a glance: a subsidy of 128 coins per block for blocks 1 to 160,814; the subsidy halves every 160,815 blocks, about 3 years at the target interval of 588 seconds; each block may claim the emission pool divided by 2^18 on top of its subsidy; no premine and no developer allocation.">
 
 - **Private transactions, inherited from Neptune.** Amounts, senders and
   receivers are hidden by default, with known limits: a receiver identifier
@@ -68,14 +96,34 @@ Baryon changes the proof of work and the issuance rules.
 - **No premine.** The Baryon networks start with no premine and no claims pool
   (`node/neptune-consensus/src/block/premine.rs`).
 
-The binaries, the data directory, the default ports and the address prefix
-still carry Neptune's names (`neptune-core`, `neptune-cli`,
-`~/.local/share/neptune/`). They will be renamed before any public network;
-the network ids and the name itself are provisional.
+> [!NOTE]
+> The binaries, the data directory, the default ports and the address prefix
+> still carry Neptune's names (`neptune-core`, `neptune-cli`,
+> `~/.local/share/neptune/`). They will be renamed before any public network;
+> the network ids and the name itself are provisional.
+
+## How it works
+
+<p align="center">
+<img src="docs/assets/how-it-works.svg" width="100%" alt="Diagram in two lanes. Consensus: wallets prove transactions with STARK proofs, composers assemble blocks, guessers search RandomX, and every node, in its default configuration, checks the RandomX work natively and verifies the proofs. Emission: each block burns part of its fees into the emission pool, which is recorded in every block header and also receives subsidy a block leaves unclaimed; each block may claim the pool divided by 2^18 on top of its subsidy.">
+</p>
+
+<details>
+<summary>The diagram in words</summary>
+
+- **Consensus.** Wallets prove transactions with STARK proofs; composers
+  assemble blocks; guessers search RandomX. In its default configuration every
+  node checks the RandomX work of every block natively and verifies the proofs.
+- **Emission.** Each block burns part of its fees. Burned coins, and subsidy
+  that a block leaves unclaimed, enter the emission pool, recorded in every
+  block header. Each block may claim the pool divided by 2^18 on top of its
+  subsidy, so the pool is paid back to later blocks slowly.
+
+</details>
 
 ## Quick start
 
-Built and tested on Linux x86-64 only. `node/rust-toolchain.toml` pins the
+**`01` Build.** Built and tested on Linux x86-64 only. `node/rust-toolchain.toml` pins the
 Rust release, which rustup installs on the initial build. On Debian or Ubuntu:
 
 ```sh
@@ -89,7 +137,7 @@ cd baryon/node
 cargo build --release -p neptune-cash -p neptune-core-cli
 ```
 
-Run a local test node that mines on its own chain, starting from genesis, with
+**`02` Run.** Run a local test node that mines on its own chain, starting from genesis, with
 no peers:
 
 ```sh
@@ -98,7 +146,7 @@ no peers:
   --tx-proving-capability=singleproof --compose --guess --guesser-threads 2
 ```
 
-In another terminal:
+**`03` Query.** In another terminal:
 
 ```sh
 ./target/release/neptune-cli block-height
@@ -106,9 +154,10 @@ In another terminal:
 ./target/release/neptune-cli shutdown
 ```
 
-The full guide, with the wallet and running several of your own nodes
-together: [docs/running-a-test-node.md](docs/running-a-test-node.md). There is
-no public test network yet.
+> [!TIP]
+> The full guide, with the wallet and running several of your own nodes
+> together: [docs/running-a-test-node.md](docs/running-a-test-node.md). There is
+> no public test network yet.
 
 ## Documentation
 
@@ -127,9 +176,10 @@ no public test network yet.
 | [SECURITY.md](SECURITY.md) | How to report a vulnerability |
 | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Conduct in the project's spaces |
 
-Documents under `node/` that come from Neptune Core unchanged (for example
-`node/docs/` and `node/CHANGELOG.md`) describe Neptune Cash and its networks,
-not Baryon.
+> [!NOTE]
+> Documents under `node/` that come from Neptune Core unchanged (for example
+> `node/docs/` and `node/CHANGELOG.md`) describe Neptune Cash and its networks,
+> not Baryon.
 
 ## Contributing and forks
 
@@ -142,9 +192,10 @@ each other's chains.
 
 ## Security
 
-Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
-Do not open a public issue for them. Only test networks exist, and their coins
-have no value.
+> [!IMPORTANT]
+> Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
+> Do not open a public issue for them. Only test networks exist, and their coins
+> have no value.
 
 ## Licence and credits
 
@@ -165,3 +216,12 @@ third-party part and its licence.
   `node/baryon-randomx/THIRD-PARTY-NOTICES.md`.
 - Triton VM, tasm-lib and twenty-first are dependencies fetched by cargo under
   their own licences.
+
+<br>
+
+<div align="center">
+<img src="docs/assets/footer.svg" width="100%" alt="">
+
+<sub>baryon-testnet-mock · test networks only · unaudited · Apache-2.0</sub>
+
+</div>

@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="184" viewBox="0 0 1280 184" role="img" aria-labelledby="t d"><title id="t">Baryon issuance at a glance</title><desc id="d">A subsidy of 128 coins per block for blocks 1 to 160,814; the subsidy halves every 160,815 blocks, about 3 years at the target interval of 588 seconds; each block may claim the emission pool divided by 2^18 on top of its subsidy; no premine and no developer allocation.</desc><defs>
+  <clipPath id="sclip"><rect width="1280" height="184" rx="18"/></clipPath>
+  <linearGradient id="sbg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#070a15"/><stop offset="1" stop-color="#0c1228"/></linearGradient>
+  <linearGradient id="sline" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="1280" y2="0"><stop offset="0" stop-color="#4fe3ff"/><stop offset="0.5" stop-color="#a98bff"/><stop offset="1" stop-color="#ff5ad9"/></linearGradient>
+  <pattern id="shex" width="31.18" height="54" patternUnits="userSpaceOnUse"><path d="M0,-18L15.59,-9L15.59,9L0,18L-15.59,9L-15.59,-9ZM31.18,-18L46.77,-9L46.77,9L31.18,18L15.59,9L15.59,-9ZM15.59,9L31.18,18L31.18,36L15.59,45L0,36L0,18ZM0,36L15.59,45L15.59,63L0,72L-15.59,63L-15.59,45ZM31.18,36L46.77,45L46.77,63L31.18,72L15.59,63L15.59,45Z" fill="none" stroke="#2a3a6a" stroke-width="1"/></pattern>
+  <filter id="sblob" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="50"/></filter>
+</defs><g clip-path="url(#sclip)">
+  <rect width="1280" height="184" fill="url(#sbg)"/>
+  <circle cx="120" cy="40" r="120" fill="#4fe3ff" fill-opacity="0.08" filter="url(#sblob)"/><circle cx="1160" cy="160" r="130" fill="#ff5ad9" fill-opacity="0.09" filter="url(#sblob)"/>
+  <rect width="1280" height="184" fill="url(#shex)" opacity="0.18"/>
+  <rect y="181" width="1280" height="3" fill="url(#sline)"/>
+</g><rect x="0.75" y="0.75" width="1278.5" height="182.5" rx="17.5" fill="none" stroke="#27345c" stroke-width="1.5"/><path d="M14,30V14H30M1250,14H1266V30" fill="none" stroke="#5d6a8f" stroke-width="1.5"/>
+<g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" text-anchor="middle">
+  <text x="128" y="80" font-size="44" font-weight="700" fill="#4fe3ff">128</text>
+  <text x="128" y="114" font-size="15" font-weight="700" letter-spacing="1.5" fill="#c9d2ee">SUBSIDY PER BLOCK</text>
+  <text x="128" y="142" font-size="16" fill="#97a3c4">blocks 1 to 160,814</text>
+  <path d="M256,34V152" stroke="#27345c" stroke-width="1"/>
+  <text x="384" y="80" font-size="44" font-weight="700" fill="#7cc0ff">160,815</text>
+  <text x="384" y="114" font-size="15" font-weight="700" letter-spacing="1.5" fill="#c9d2ee">BLOCKS PER HALVING</text>
+  <text x="384" y="142" font-size="16" fill="#97a3c4">about 3 years</text>
+  <path d="M512,34V152" stroke="#27345c" stroke-width="1"/>
+  <text x="640" y="80" font-size="44" font-weight="700" fill="#a98bff">588 s</text>
+  <text x="640" y="114" font-size="15" font-weight="700" letter-spacing="1.5" fill="#c9d2ee">TARGET INTERVAL</text>
+  <text x="640" y="142" font-size="16" fill="#97a3c4">between blocks</text>
+  <path d="M768,34V152" stroke="#27345c" stroke-width="1"/>
+  <text x="896" y="80" font-size="44" font-weight="700" fill="#d472ec">÷ 2^18</text>
+  <text x="896" y="114" font-size="15" font-weight="700" letter-spacing="1.5" fill="#c9d2ee">POOL CLAIM</text>
+  <text x="896" y="142" font-size="16" fill="#97a3c4">max, on top of subsidy</text>
+  <path d="M1024,34V152" stroke="#27345c" stroke-width="1"/>
+  <text x="1152" y="80" font-size="44" font-weight="700" fill="#ff5ad9">NONE</text>
+  <text x="1152" y="114" font-size="15" font-weight="700" letter-spacing="1.5" fill="#c9d2ee">PREMINE</text>
+  <text x="1152" y="142" font-size="16" fill="#97a3c4">no developer allocation</text>
+</g></svg>
