@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the mutator set after a
+// block takes the network (docs/design/emission.md, 2.3).
+
 use macro_rules_attr::apply;
 use neptune_consensus::block::Block;
 use neptune_primitives::network::Network;
@@ -13,7 +16,7 @@ async fn nop_pw_is_valid() {
     let network = Network::Main;
     let genesis = Block::genesis(network);
     let nop = TransactionDetails::nop(
-        genesis.mutator_set_accumulator_after().unwrap(),
+        genesis.mutator_set_accumulator_after(network).unwrap(),
         Timestamp::now(),
         network,
     );

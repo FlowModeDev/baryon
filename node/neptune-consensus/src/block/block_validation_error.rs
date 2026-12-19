@@ -1,3 +1,9 @@
+// Modified by the Baryon project, 2026: added the last variants,
+// for `Block::validate_tip` on networks whose proof of work is RandomX and for
+// the Baryon emission's burn and emission pool (docs/design/emission.md, 4.2).
+// New variants go last, because the place of a variant is part of the error
+// IDs in the consensus programs.
+
 use neptune_mutator_set::removal_record::removal_record_list::RemovalRecordListUnpackError;
 
 use crate::type_scripts::native_currency_amount::NativeCurrencyAmount;
@@ -164,6 +170,40 @@ pub enum BlockValidationError {
     ///      claim commits to.
     #[error("Removal records must match the claim's index commitment")]
     RemovalIndexCommitmentMismatch,
+
+    /// Baryon: on a network whose proof of work is RandomX, a block's claim
+    /// does not vouch for the work of its ancestors, so a tip is validated
+    /// only together with them.
+    #[error(
+        "a block on a network whose proof of work is RandomX cannot be validated without \
+         its parent"
+    )]
+    TipWithoutAncestorsOnRandomX,
+
+    /// Baryon (2.y): the block's fee does not cover the burn of its
+    /// transaction's weight, or the burn cannot be computed.
+    #[error("the block's fee must cover the burn of its transaction's weight")]
+    BurnNotCovered,
+
+    /// Baryon (2.z): the emission pool in the block's PoW field is not an
+    /// amount.
+    #[error("the block's PoW field must hold the emission pool as an amount")]
+    BadEmissionPoolEncoding,
+
+    /// Baryon (2.z): the emission pool in the parent's PoW field is not an
+    /// amount.
+    #[error("the parent's PoW field must hold the emission pool as an amount")]
+    BadEmissionPoolEncodingOfParent,
+
+    /// Baryon (2.z): the block's emission pool is not the parent's plus the
+    /// subsidy and the burn, minus the coinbase.
+    #[error("the block's emission pool must follow from its parent's")]
+    EmissionPoolMismatch,
+
+    /// Baryon (2.z): the block's emission pool exceeds every coin the schedule
+    /// issues.
+    #[error("the block's emission pool must not exceed the emission's cap")]
+    EmissionPoolAboveCap,
 }
 
 impl From<RemovalRecordListUnpackError> for BlockValidationError {

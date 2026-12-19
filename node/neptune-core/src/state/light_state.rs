@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the recent mutator sets
+// know the network (docs/design/emission.md, 2.3).
+
 use neptune_consensus::block::Block;
 use neptune_mempool::recent_mutator_sets::RecentMutatorSets;
 use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
@@ -36,7 +39,7 @@ impl LightState {
     /// Contruct a new light state, from a block.
     pub fn new(block: Block, network: Network) -> Self {
         Self {
-            recent_mutator_sets: RecentMutatorSets::new(&block),
+            recent_mutator_sets: RecentMutatorSets::new(&block, network),
             tip: block,
             time_to_mine: None,
             network,

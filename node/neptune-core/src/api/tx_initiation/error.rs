@@ -1,5 +1,8 @@
 //! provides error types related to initiating transactions.
 
+// Modified by the Baryon project, 2026: an error for a fee that
+// does not pay the burn (docs/design/emission.md, 2.4).
+
 use neptune_consensus::proof_abstractions::error::CreateProofError;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_mutator_set::MutatorSetError;
@@ -58,6 +61,15 @@ pub enum CreateTxError {
 
     #[error("Mutator set error: {0}")]
     MutatorSetError(MutatorSetError),
+
+    /// Baryon: the fee does not pay the burn of the transaction's weight, so
+    /// no node of a Baryon network would relay the transaction
+    /// (docs/design/emission.md, 2.4).
+    #[error("fee {fee} does not pay this transaction's burn; the least fee is {minimum}")]
+    FeeBelowBurn {
+        fee: NativeCurrencyAmount,
+        minimum: NativeCurrencyAmount,
+    },
 }
 /// enumerates possible upgrade-proof errors
 #[derive(Debug, Clone, thiserror::Error)]

@@ -1,3 +1,5 @@
+# Modified by the Baryon project, 2026: homepage and repository point at Baryon.
+
 [package]
 name = "neptune-archival-mutator-set"
 description = "Archival mutator set backed by neptune-database storage. The database-backed companion to the in-memory accumulator in neptune-mutator-set."
@@ -7,8 +9,8 @@ version = "0.21.0"
 edition = "2021"
 license = "Apache-2.0"
 
-homepage = "https://neptune.cash/"
-repository = "https://github.com/Neptune-Crypto/neptune-core/"
+homepage = "https://github.com/FlowModeDev/baryon"
+repository = "https://github.com/FlowModeDev/baryon"
 
 [features]
 # exposes the test-support constructors (`empty_rusty_mutator_set`,

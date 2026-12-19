@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the mutator set after a
+// block takes the network (docs/design/emission.md, 2.3).
+
 use macro_rules_attr::apply;
 use neptune_consensus::block::block_appendix::BlockAppendix;
 use neptune_consensus::block::block_transaction::BlockTransaction;
@@ -82,14 +85,14 @@ async fn disallow_double_spends_across_blocks() {
     // is invalid.
     let later = now + Timestamp::months(1);
     let catch_up = MutatorSetCatchUp::from_update(
-        &block1.mutator_set_accumulator_after().unwrap(),
+        &block1.mutator_set_accumulator_after(network).unwrap(),
         &tx.kernel.inputs,
         &block2.mutator_set_update(network).unwrap(),
     )
     .unwrap();
     let tx = Transaction::new_with_updated_mutator_set_records_given_proof(
         tx.kernel,
-        &block1.mutator_set_accumulator_after().unwrap(),
+        &block1.mutator_set_accumulator_after(network).unwrap(),
         &catch_up,
         tx.proof.into_single_proof(),
         TritonVmJobQueue::get_instance(),
@@ -107,7 +110,7 @@ async fn disallow_double_spends_across_blocks() {
         block3.body(),
         block3.header().height,
         block2.hash(),
-        &block2.mutator_set_accumulator_after().unwrap(),
+        &block2.mutator_set_accumulator_after(network).unwrap(),
         network,
     );
     block3.set_appendix(BlockAppendix::new(claims));

@@ -1,3 +1,7 @@
+// Modified by the Baryon project, 2026: the offset that the count
+// of generations adds to the height is a parameter of the snippet; upstream's
+// snippet is unchanged (docs/design/emission.md, section 1.4).
+
 use neptune_primitives::block_height::BLOCKS_PER_GENERATION;
 use neptune_primitives::block_height::NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT;
 use tasm_lib::arithmetic::i128::shift_right::ShiftRight as I128ShiftRight;
@@ -20,8 +24,27 @@ use crate::block::INITIAL_BLOCK_SUBSIDY;
 /// BEFORE: _ *epoch height
 /// AFTER:  _ [block_subsidy: i128]
 /// ```
+///
+/// Baryon: the offset that the count of generations adds to the height is a
+/// parameter. Neptune's networks add the 21,310 blocks left from their 2025
+/// restart; the Baryon networks add none. Each value is a snippet of its own,
+/// with its own entrypoint, and upstream's is the snippet it always was.
 #[derive(Debug, Copy, Clone)]
-pub(super) struct BlockSubsidy;
+pub(super) struct BlockSubsidy {
+    generation_offset: u64,
+}
+
+impl BlockSubsidy {
+    /// Upstream's snippet, with the offset of Neptune's restart.
+    pub(super) const UPSTREAM: Self = Self {
+        generation_offset: NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT,
+    };
+
+    /// The snippet of the Baryon networks: the same code, with no offset.
+    pub(super) const BARYON: Self = Self {
+        generation_offset: 0,
+    };
+}
 
 impl BasicSnippet for BlockSubsidy {
     fn parameters(&self) -> Vec<(DataType, String)> {
@@ -36,7 +59,14 @@ impl BasicSnippet for BlockSubsidy {
     }
 
     fn entrypoint(&self) -> String {
-        "neptune_consensus_block_subsidy".to_string()
+        if self.generation_offset == NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT {
+            "neptune_consensus_block_subsidy".to_string()
+        } else {
+            format!(
+                "neptune_consensus_block_subsidy_offset_{}",
+                self.generation_offset
+            )
+        }
     }
 
     fn code(&self, library: &mut Library) -> Vec<LabelledInstruction> {
@@ -56,7 +86,7 @@ impl BasicSnippet for BlockSubsidy {
 
                 dup 2 {&field!(Epoch::equivalent_height_offset)} read_mem 1 pop 1 split
                 call {u64_add}
-                push 0 push {NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT}
+                push 0 push {self.generation_offset}
                 call {u64_add}
                 // _ *epoch hi lo
 
@@ -130,8 +160,16 @@ mod tests {
     }
 
     fn block_subsidy_in_vm_under(epoch: &Epoch, height: u64) -> NativeCurrencyAmount {
+        block_subsidy_in_vm_with(BlockSubsidy::UPSTREAM, epoch, height)
+    }
+
+    fn block_subsidy_in_vm_with(
+        snippet: BlockSubsidy,
+        epoch: &Epoch,
+        height: u64,
+    ) -> NativeCurrencyAmount {
         let mut library = Library::new();
-        let block_subsidy = library.import(Box::new(BlockSubsidy));
+        let block_subsidy = library.import(Box::new(snippet));
         let program = Program::new(&triton_asm!(
             push {FIRST_NON_DETERMINISTICALLY_INITIALIZED_MEMORY_ADDRESS}
             read_io 1
@@ -169,7 +207,7 @@ mod tests {
         let quarter = |amount: NativeCurrencyAmount| amount.half().half();
         for height in [1_000, 1_001, 1 << 20, (1 << 32) + 7, 1 << 40] {
             let equivalent = BlockHeight::from(750 + (height >> 2));
-            let expected = quarter(Block::block_subsidy(equivalent));
+            let expected = quarter(Block::block_subsidy(Network::Main, equivalent));
             assert_eq!(
                 expected,
                 epoch.block_subsidy(height.into()),
@@ -244,7 +282,7 @@ mod tests {
             .map(|height| quartered.block_subsidy(height.into()))
             .collect();
         assert_eq!(
-            Block::block_subsidy(equivalent.into()),
+            Block::block_subsidy(Network::Main, equivalent.into()),
             shared.into_iter().sum::<NativeCurrencyAmount>()
         );
 
@@ -300,9 +338,72 @@ mod tests {
         }
 
         for height in heights {
-            let expected = Block::block_subsidy(BlockHeight::from(height));
+            let expected = Block::block_subsidy(Network::Main, BlockHeight::from(height));
             assert_eq!(expected, block_subsidy_in_vm(height), "height {height}");
         }
+    }
+
+    /// Baryon: both snippets agree with the epoch's native subsidy, each with
+    /// its own offset, at random heights over the whole range (high limbs
+    /// included) and under random epochs with speedups and equivalent-height
+    /// offsets.
+    #[test]
+    fn both_snippets_agree_with_the_epoch_at_random_heights_and_epochs() {
+        use rand::rngs::StdRng;
+        use rand::RngExt;
+        use rand::SeedableRng;
+
+        let mut rng = StdRng::seed_from_u64(5550048);
+        for _ in 0..300 {
+            let epoch = Epoch {
+                speedup_log2: bfe!(rng.random_range(0..8u64)),
+                equivalent_height_offset: bfe!(rng.random_range(0..1u64 << 40)),
+                ..Epoch::default()
+            };
+            // Small enough that the equivalent height stays a u64.
+            let height: u64 = if rng.random_bool(0.5) {
+                rng.random_range(0..1u64 << 63)
+            } else {
+                rng.random_range(0..200 * BLOCKS_PER_GENERATION)
+            };
+            for (snippet, offset) in [
+                (BlockSubsidy::UPSTREAM, NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT),
+                (BlockSubsidy::BARYON, 0),
+            ] {
+                assert_eq!(
+                    epoch.block_subsidy_with_offset(height.into(), offset),
+                    block_subsidy_in_vm_with(snippet, &epoch, height),
+                    "height {height}, offset {offset}"
+                );
+            }
+        }
+    }
+
+    /// Baryon: the snippet without the offset agrees with the schedule of
+    /// the Baryon networks at every generation boundary, and its entrypoint is
+    /// its own, while upstream's snippet keeps its name.
+    #[test]
+    fn baryon_snippet_agrees_with_the_baryon_schedule() {
+        let mut heights = vec![0, 1];
+        for generation in 1..130 {
+            let boundary = generation * BLOCKS_PER_GENERATION;
+            heights.extend([boundary - 1, boundary, boundary + 1]);
+        }
+        for height in heights {
+            for network in [Network::Baryon, Network::BaryonTestnetMock] {
+                let expected = Block::block_subsidy(network, BlockHeight::from(height));
+                let in_vm = block_subsidy_in_vm_with(BlockSubsidy::BARYON, &epoch(), height);
+                assert_eq!(expected, in_vm, "{network} at {height}");
+            }
+        }
+        assert_eq!(
+            "neptune_consensus_block_subsidy",
+            BlockSubsidy::UPSTREAM.entrypoint()
+        );
+        assert_eq!(
+            "neptune_consensus_block_subsidy_offset_0",
+            BlockSubsidy::BARYON.entrypoint()
+        );
     }
 
     #[test]
@@ -315,7 +416,7 @@ mod tests {
             u64::from(u32::MAX) * 3,
             1 << 62,
         ] {
-            assert!(Block::block_subsidy(BlockHeight::from(height)).is_zero());
+            assert!(Block::block_subsidy(Network::Main, BlockHeight::from(height)).is_zero());
             assert!(block_subsidy_in_vm(height).is_zero());
         }
     }

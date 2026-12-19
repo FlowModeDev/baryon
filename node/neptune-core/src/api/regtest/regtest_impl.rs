@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: no blocks without work on
+// networks whose proof of work is RandomX.
+
 use neptune_consensus::block::Block;
 use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
 use neptune_primitives::timestamp::Timestamp;
@@ -211,6 +214,16 @@ impl RegTestPrivate {
         seed: [u8; 32],
         include_mempool_txs: bool,
     ) -> Result<Digest, RegTestError> {
+        // Baryon: blocks there need real work, which only the guesser finds
+        // (docs/design/randomx.md, D11).
+        let network = self.global_state_lock.cli().network;
+        if network.uses_randomx() {
+            return Err(RegTestError::Failed(format!(
+                "{network} has RandomX proof of work: blocks need real work; run the node \
+                 with --guess instead"
+            )));
+        }
+
         let find_valid_pow = true;
         let (block, expected_utxos) = self
             .compose(timestamp, seed, include_mempool_txs, find_valid_pow)

@@ -1,3 +1,7 @@
+// Modified by the Baryon project, 2026: the PoW field carries the
+// Baryon emission pool in four of its free words
+// (docs/design/emission.md, section 4.1).
+
 use std::fmt::Display;
 
 use get_size2::GetSize;
@@ -386,6 +390,33 @@ impl<const MERKLE_TREE_HEIGHT: usize> Pow<MERKLE_TREE_HEIGHT> {
         self.set_lustration_status_raw(encoding);
     }
 
+    /// Baryon: the emission pool `P` after this block, which the
+    /// PoW field keeps in the four words that follow the lustration status
+    /// (docs/design/emission.md, section 4.1). A pure decoder: it fails if a
+    /// word is not a u32 limb or if the amount is negative. It does not check
+    /// the cap, which is a rule of its own, so that the native checks and the
+    /// program refuse the same headers with the same errors.
+    pub fn emission_pool(&self) -> Result<NativeCurrencyAmount, PowValidationError> {
+        let [_, e1, e2, e3, e4] = self.path_a[MERKLE_TREE_HEIGHT - 1].values();
+        match NativeCurrencyAmount::decode(&[e1, e2, e3, e4]) {
+            Ok(pool) if !pool.is_negative() => Ok(*pool),
+            _ => Err(PowValidationError::CannotParseEmissionPool),
+        }
+    }
+
+    /// Baryon: set the emission pool in the PoW field. The word before it, the
+    /// last of the lustration status, stays; setting the lustration status
+    /// keeps the pool in turn.
+    pub(super) fn set_emission_pool(&mut self, pool: NativeCurrencyAmount) {
+        let encoding: [BFieldElement; 4] = pool
+            .encode()
+            .try_into()
+            .expect("an amount encodes as four limbs");
+        let [e1, e2, e3, e4] = encoding;
+        let [e0, _, _, _, _] = self.path_a[MERKLE_TREE_HEIGHT - 1].values();
+        self.path_a[MERKLE_TREE_HEIGHT - 1] = Digest([e0, e1, e2, e3, e4]);
+    }
+
     pub(super) fn version_in_pow(&self) -> BFieldElement {
         let [_, _, _, _, version] = self.path_a[MERKLE_TREE_HEIGHT - 3].values();
 
@@ -489,6 +520,9 @@ pub enum PowValidationError {
     PathBInvalid,
     ThresholdNotMet,
     CannotParseLustrationCounter,
+
+    /// Baryon: appended last, since error IDs follow the discriminant.
+    CannotParseEmissionPool,
 }
 
 impl PowValidationError {
@@ -557,6 +591,64 @@ pub(crate) mod tests {
     use crate::block::test_helpers::invalid_empty_block;
     use crate::block::DIFFICULTY_LIMIT_FOR_TESTS;
     use crate::type_scripts::native_currency_amount::NativeCurrencyAmount;
+
+    /// Baryon: the emission pool takes the four free words after the
+    /// lustration status, and each setter keeps what the other wrote.
+    #[test]
+    fn emission_pool_and_lustration_status_share_a_word_without_clashing() {
+        let status = LustrationStatus {
+            counter: NativeCurrencyAmount::coins(5),
+            max_lustrating_aocl_leaf_index: u64::MAX,
+        };
+        let pool =
+            NativeCurrencyAmount::from_nau(crate::block::emission::BARYON_EMISSION_CAP_NAU + 1);
+
+        let mut pow = Pow::<29>::default();
+        assert_eq!(Ok(NativeCurrencyAmount::zero()), pow.emission_pool());
+        pow.set_lustration_status(status);
+        pow.set_emission_pool(pool);
+        assert_eq!(Ok(status), pow.lustration_status());
+        assert_eq!(Ok(pool), pow.emission_pool());
+
+        let mut pow = Pow::<29>::default();
+        pow.set_emission_pool(pool);
+        pow.set_lustration_status(status);
+        assert_eq!(Ok(status), pow.lustration_status());
+        assert_eq!(Ok(pool), pow.emission_pool());
+    }
+
+    /// Baryon: the decoder refuses a word that is not a u32 limb and a
+    /// negative amount, and nothing else; the cap is not its business.
+    #[test]
+    fn emission_pool_decoder_refuses_what_is_not_an_amount() {
+        let at = |words: [BFieldElement; 4]| {
+            let mut pow = Pow::<29>::default();
+            let [e0, ..] = pow.path_a[29 - 1].values();
+            pow.path_a[29 - 1] = Digest([e0, words[0], words[1], words[2], words[3]]);
+            pow.emission_pool()
+        };
+        let refused = Err(PowValidationError::CannotParseEmissionPool);
+        assert_eq!(refused, at(bfe_array![1u64 << 32, 0, 0, 0]));
+        assert_eq!(refused, at(bfe_array![0, 0, 0, 1u64 << 31]));
+        assert_eq!(refused, at(bfe_array![0, 0, 0, u64::from(u32::MAX)]));
+        assert!(at(bfe_array![0, 0, 0, (1u64 << 31) - 1]).is_ok());
+        assert_eq!(
+            1_000_804,
+            PowValidationError::CannotParseEmissionPool.error_id()
+        );
+    }
+
+    /// Baryon: every genesis block starts the pool at zero.
+    #[test]
+    fn genesis_pool_is_zero() {
+        for network in [Network::Baryon, Network::BaryonTestnetMock] {
+            let genesis = crate::block::Block::genesis(network);
+            assert_eq!(
+                Ok(NativeCurrencyAmount::zero()),
+                genesis.header().pow.emission_pool()
+            );
+        }
+    }
 
     #[test]
     fn lustration_encoding_error_on_invalid_amount() {

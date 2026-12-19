@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: recognise Baryon address
+// prefixes.
+
 use std::str::FromStr;
 
 use neptune_primitives::network::Network;
@@ -40,6 +43,8 @@ fn key_type_from_hrp(hrp: &str) -> Option<KeyType> {
         Network::RegTest,
         Network::TestnetMock,
         Network::Testnet(0),
+        Network::Baryon,
+        Network::BaryonTestnetMock,
     ] {
         for key_type in KeyType::iter() {
             if hrp == key_type.get_hrp(network) {

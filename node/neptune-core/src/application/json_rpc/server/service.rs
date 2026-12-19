@@ -1,3 +1,8 @@
+// Modified by the Baryon project, 2026: no Tip5 block templates on
+// networks whose proof of work is RandomX; the template's metadata and the
+// block test helpers take the network, whose burn may reduce the guesser's
+// reward (docs/design/emission.md, 2.3).
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1464,6 +1469,19 @@ impl RpcApi for RpcServer {
         request: GetBlockTemplateRequest,
     ) -> RpcResult<GetBlockTemplateResponse> {
         let network = self.state.cli().network;
+
+        // Baryon: the template's threshold is Tip5's, which is false where
+        // the proof of work is RandomX (docs/design/randomx.md, D10). The
+        // method is not available there; the server's answer carries no
+        // message of its own, so the reason goes to the log.
+        if network.uses_randomx() {
+            tracing::warn!(
+                "Refused a block template: {network} has RandomX proof of work, for which no \
+                 block template is served yet"
+            );
+            return Err(RpcError::Server(JsonError::MethodNotFound));
+        }
+
         let address = ReceivingAddress::from_bech32m(&request.guesser_address, network)
             .map_err(|_| RpcError::InvalidAddress)?;
 
@@ -1489,7 +1507,7 @@ impl RpcApi for RpcServer {
 
         let template = RpcBlockTemplate {
             block: RpcBlock::from(&proposal),
-            metadata: RpcBlockTemplateMetadata::new(&proposal, difficulty),
+            metadata: RpcBlockTemplateMetadata::new(&proposal, difficulty, network),
         };
 
         Ok(GetBlockTemplateResponse {
@@ -2019,6 +2037,7 @@ pub mod tests {
         let block_1 = invalid_block_with_transaction(
             &Block::genesis(network),
             devnet_artifacts.transaction().clone(),
+            network,
         );
         rpc_server.state.set_new_tip(block_1.clone()).await.unwrap();
 
@@ -2148,7 +2167,11 @@ pub mod tests {
             kernel: tx_block1,
             proof: TransactionProof::invalid(),
         };
-        let block1 = invalid_block_with_transaction(&Block::genesis(Network::Main), tx_block1);
+        let block1 = invalid_block_with_transaction(
+            &Block::genesis(Network::Main),
+            tx_block1,
+            Network::Main,
+        );
         rpc_server.state.set_new_tip(block1.clone()).await.unwrap();
 
         let digest = rpc_server.tip_digest().await.unwrap().digest;
@@ -2182,7 +2205,11 @@ pub mod tests {
             kernel: tx_block1,
             proof: TransactionProof::invalid(),
         };
-        let block1 = invalid_block_with_transaction(&Block::genesis(Network::Main), tx_block1);
+        let block1 = invalid_block_with_transaction(
+            &Block::genesis(Network::Main),
+            tx_block1,
+            Network::Main,
+        );
         rpc_server.state.set_new_tip(block1.clone()).await.unwrap();
 
         for height in [BlockHeight::genesis(), BlockHeight::genesis().next()] {
@@ -2265,8 +2292,9 @@ pub mod tests {
             kernel: tx_block2,
             proof: TransactionProof::invalid(),
         };
-        let block1 = invalid_block_with_transaction(&Block::genesis(Network::Main), tx_block1);
-        let block2 = invalid_block_with_transaction(&Block::genesis(Network::Main), tx_block2);
+        let genesis = Block::genesis(Network::Main);
+        let block1 = invalid_block_with_transaction(&genesis, tx_block1, Network::Main);
+        let block2 = invalid_block_with_transaction(&genesis, tx_block2, Network::Main);
         rpc_server.state.set_new_tip(block1.clone()).await.unwrap();
         rpc_server.state.set_new_tip(block2.clone()).await.unwrap();
 
@@ -2333,7 +2361,11 @@ pub mod tests {
             kernel: transaction_kernel,
             proof: TransactionProof::invalid(),
         };
-        let block = invalid_block_with_transaction(&Block::genesis(Network::Main), transaction);
+        let block = invalid_block_with_transaction(
+            &Block::genesis(Network::Main),
+            transaction,
+            Network::Main,
+        );
         rpc_server.state.set_new_tip(block.clone()).await.unwrap();
 
         for (i, output) in block.body().transaction_kernel().outputs.iter().enumerate() {
@@ -2414,6 +2446,7 @@ pub mod tests {
         let block_1 = invalid_block_with_transaction(
             &Block::genesis(network),
             devnet_artifacts.transaction().clone(),
+            network,
         );
         let block_2 = invalid_empty_block(&block_1, network);
         rpc_server.state.set_new_tip(block_1.clone()).await.unwrap();
@@ -3022,7 +3055,7 @@ pub mod tests {
                     .unwrap();
 
                 assert_eq!(
-                    receiving_block.all_addition_records().unwrap()
+                    receiving_block.all_addition_records(network).unwrap()
                         [incoming.output_index.unwrap() as usize],
                     incoming.addition_record.into()
                 );
@@ -3084,7 +3117,7 @@ pub mod tests {
                     .unwrap();
 
                 assert_eq!(
-                    receiving_block.all_addition_records().unwrap()
+                    receiving_block.all_addition_records(network).unwrap()
                         [incoming.output_index.unwrap() as usize],
                     incoming.addition_record.into()
                 );
@@ -3327,6 +3360,7 @@ pub mod tests {
                 let block = invalid_block_with_transaction(
                     &previous_block,
                     devnet_artifacts.transaction().clone(),
+                    network,
                 );
                 rpc_server.state.set_new_tip(block.clone()).await.unwrap();
 

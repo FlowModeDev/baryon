@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the mutator set after a
+// block takes the network (docs/design/emission.md, 2.3).
+
 mod common;
 
 use common::genesis_node::GenesisNode;
@@ -141,7 +144,9 @@ pub async fn simple_raise() -> anyhow::Result<()> {
     let upgrade_timeout_secs = 30;
     let tip = bob.gsl.lock_guard().await.chain.tip().to_owned();
     assert_eq!(3u64, u64::from(tip.header().height));
-    let tip_msa = tip.mutator_set_accumulator_after().unwrap();
+    let tip_msa = tip
+        .mutator_set_accumulator_after(alice.gsl.cli().network)
+        .unwrap();
     let upgraded_tx =
         wait_until_confirmable_single_proof_tx(&bob, &tip_msa, upgrade_timeout_secs).await?;
     assert_eq!(
@@ -252,7 +257,9 @@ pub async fn raise_followed_by_update() -> anyhow::Result<()> {
         .await?;
     let tip = bob.gsl.lock_guard().await.chain.tip().to_owned();
     assert_eq!(4u64, u64::from(tip.header().height));
-    let tip_msa = tip.mutator_set_accumulator_after().unwrap();
+    let tip_msa = tip
+        .mutator_set_accumulator_after(alice.gsl.cli().network)
+        .unwrap();
 
     // bob raises the transaction and updates it to the tip. His upgrade timer
     // ticks every N seconds and several (mock) proving jobs must run, so allow

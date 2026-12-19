@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the block subsidy takes
+// the network (docs/design/emission.md, section 1.4).
+
 //! BlockInfo is a concise summary of a block intended for human
 //! consumption/reporting in block explorers, cli, dashboard, etc.
 
@@ -8,6 +11,7 @@ use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmoun
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::difficulty_control::Difficulty;
 use neptune_primitives::difficulty_control::ProofOfWork;
+use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
 use rand::distr::Distribution;
 use rand::distr::StandardUniform;
@@ -122,8 +126,10 @@ impl BlockInfo {
     /// note that this calculated value may be more than the coinbase_amount
     /// field because a miner may choose to reward themself less than the
     /// calculated reward amount.
-    pub fn expected_coinbase_amount(&self) -> NativeCurrencyAmount {
-        Block::block_subsidy(self.height)
+    ///
+    /// Baryon: on the given network, whose schedule may differ.
+    pub fn expected_coinbase_amount(&self, network: Network) -> NativeCurrencyAmount {
+        Block::block_subsidy(network, self.height)
     }
 }
 

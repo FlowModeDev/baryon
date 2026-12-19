@@ -1,3 +1,5 @@
+# Modified by the Baryon project, 2026: homepage and repository point at Baryon.
+
 [package]
 name = "neptune-cash"
 description = "A layer-1 cryptocurrency featuring scalable privacy and post-quantum security."
@@ -8,8 +10,8 @@ edition = "2021"
 license = "Apache-2.0"
 readme = "../README.md"
 
-homepage = "https://neptune.cash/"
-repository = "https://github.com/Neptune-Crypto/neptune-core/"
+homepage = "https://github.com/FlowModeDev/baryon"
+repository = "https://github.com/FlowModeDev/baryon"
 
 default-run = "neptune-core"
 

@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the mutator set after a
+// block takes the network (docs/design/emission.md, 2.3).
+
 use divan::Bencher;
 use neptune_cash::application::config::cli_args;
 use neptune_cash::bench_helpers::devops_global_state_genesis;
@@ -176,7 +179,7 @@ mod maintain_membership_proofs {
                     global_state
                         .wallet_state
                         .update_wallet_state_with_new_block(
-                            &block1.mutator_set_accumulator_after().unwrap(),
+                            &block1.mutator_set_accumulator_after(network).unwrap(),
                             &block2,
                             maintain_msmps_from_block_data,
                         )

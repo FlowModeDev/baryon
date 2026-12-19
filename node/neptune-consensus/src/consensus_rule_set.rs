@@ -1,5 +1,8 @@
+// Modified by the Baryon project, 2026: Baryon main uses main-net
+// proving work; no premine or claims pool in the Baryon lustration counter;
+// the generations are counted per network.
+
 use neptune_primitives::block_height::BlockHeight;
-use neptune_primitives::block_height::NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT;
 use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
 use num_traits::Zero;
@@ -11,9 +14,9 @@ use crate::block::validity::block_program::BlockProgram;
 use crate::block::validity::epoch_table::Epoch;
 use crate::block::validity::epoch_table::EpochTable;
 use crate::block::validity::swbf_update::aggregation::SwbfUpdateAggregation;
+use crate::block::Block;
 use crate::block::INITIAL_BLOCK_SUBSIDY;
 use crate::block::MAX_NUM_INPUTS_OUTPUTS_ANNOUNCEMENTS;
-use crate::block::PREMINE_MAX_SIZE;
 use crate::proof_abstractions::tasm::program::TritonProgram;
 use crate::transaction::validity::single_proof::SingleProof;
 use crate::type_scripts::native_currency_amount::NativeCurrencyAmount;
@@ -294,7 +297,7 @@ impl ConsensusRuleSet {
             | ConsensusRuleSet::HardforkGamma
             | ConsensusRuleSet::HardforkDelta => 0,
             ConsensusRuleSet::SoftforkEpsilon => match network {
-                Network::Main | Network::Testnet(0) => 1 << 23,
+                Network::Main | Network::Testnet(0) | Network::Baryon => 1 << 23,
                 Network::Testnet(1) => 1 << 22,
                 _ if network.use_mock_proof() => 0,
                 _ => 1 << 21,
@@ -616,8 +619,8 @@ impl ConsensusRuleSet {
         let first_hf_beta_block = Self::first_lustration_block(network);
         let first_hf_gamma_block = Self::hardfork_gamma_activation_block_height(network);
         assert!(
-            first_hf_beta_block.get_generation().is_zero()
-                && first_hf_gamma_block.get_generation().is_zero(),
+            first_hf_beta_block.get_generation_on(network).is_zero()
+                && first_hf_gamma_block.get_generation_on(network).is_zero(),
             "This calculation assumes all transparency gateways start at generation zero."
         );
         let reset = if block_height < first_hf_beta_block {
@@ -628,12 +631,11 @@ impl ConsensusRuleSet {
             first_hf_gamma_block
         };
 
-        let premine = PREMINE_MAX_SIZE;
-        let claims_pool = INITIAL_BLOCK_SUBSIDY
-            .scalar_mul(u32::try_from(NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT).unwrap());
+        // The Baryon networks have neither a premine nor a claims pool.
+        let premine_and_claims_pool = Block::premine_and_claims_pool_for(network);
         let mined_by_reset =
             INITIAL_BLOCK_SUBSIDY.scalar_mul(u32::try_from(reset.value()).unwrap());
-        Some(premine + claims_pool + mined_by_reset)
+        Some(premine_and_claims_pool + mined_by_reset)
     }
 
     fn hardfork_gamma_activation_block_height(network: Network) -> BlockHeight {

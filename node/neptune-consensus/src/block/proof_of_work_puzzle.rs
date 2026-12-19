@@ -1,4 +1,8 @@
+// Modified by the Baryon project, 2026: the guesser reward of a
+// puzzle depends on the network (docs/design/emission.md, 2.3).
+
 use neptune_primitives::difficulty_control::Difficulty;
+use neptune_primitives::network::Network;
 use serde::Deserialize;
 use serde::Serialize;
 use tasm_lib::prelude::Digest;
@@ -56,10 +60,13 @@ impl ProofOfWorkPuzzle {
     /// - The provided difficulty will be used, regardless of the consensus
     ///   rule set. So it must be correct.
     // TODO: Remove 2nd argument when hardfork-beta is activated
-    pub fn new(block_proposal: Block, difficulty: Difficulty) -> Self {
+    ///
+    /// Baryon: the guesser reward is the one of the network the proposal is
+    /// for, whose burn may reduce it.
+    pub fn new(block_proposal: Block, difficulty: Difficulty, network: Network) -> Self {
         let guesser_reward = block_proposal
             .body()
-            .total_guesser_reward()
+            .total_guesser_reward(network)
             .expect("Block proposal must have well-defined guesser reward");
         let auth_paths = block_proposal.pow_mast_paths();
         let threshold = difficulty.target();

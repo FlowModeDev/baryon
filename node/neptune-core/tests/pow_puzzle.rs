@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: a puzzle takes the
+// network (docs/design/emission.md, 2.3).
+
 mod common;
 
 use common::genesis_node::GenesisNode;
@@ -38,7 +41,7 @@ pub async fn can_find_valid_pow_solution() {
     proposal.set_header_guesser_data(guesser_address.into());
 
     let latest_block_header = *alice.gsl.lock_guard().await.chain.tip().header();
-    let puzzle = ProofOfWorkPuzzle::new(proposal.clone(), latest_block_header.difficulty);
+    let puzzle = ProofOfWorkPuzzle::new(proposal.clone(), latest_block_header.difficulty, network);
     println!("puzzle:\n\n{}", serde_json::to_string(&puzzle).unwrap());
 
     let solution = puzzle.solve(ConsensusRuleSet::HardforkGamma);

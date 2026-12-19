@@ -1,3 +1,9 @@
+// Modified by the Baryon project, 2026: the block subsidy takes the
+// network (docs/design/emission.md, section 1.4); so do the mutator set
+// after a block and the block test helpers; a test that a Baryon block's return
+// pool follows from its parent's (rule 2.z; docs/design/emission.md, 2.3 and
+// 4.2).
+
 use itertools::Itertools;
 use neptune_consensus::block::arbitrary_kernel as block_with_arbkernel;
 use neptune_consensus::block::block_appendix::BlockAppendix;
@@ -338,7 +344,12 @@ async fn block_with_mutator_set_update_integrity_error_fails_2e(
         .mutator_set_accumulator_mut()
         .add(&record_addition_an);
     let new_kernel = TransactionKernelModifier::default()
-        .mutator_set_hash(b_prev.mutator_set_accumulator_after().unwrap().hash())
+        .mutator_set_hash(
+            b_prev
+                .mutator_set_accumulator_after(network)
+                .unwrap()
+                .hash(),
+        )
         .modify(b_new.kernel.body.transaction_kernel.clone());
     b_new.kernel_mut().body.transaction_kernel = new_kernel;
     let consensus_rule_set = ConsensusRuleSet::infer_from(network, b_new.header().height);
@@ -369,7 +380,13 @@ async fn block_whose_transaction_names_another_mutator_set_fails_2t(
     let network = Network::Main;
     let (b_prev, ts, rness) = s;
     let mut b_new = fake_valid_successor_for_tests(&b_prev, ts, rness, network).await;
-    prop_assume!(other_mutator_set_hash != b_prev.mutator_set_accumulator_after().unwrap().hash());
+    prop_assume!(
+        other_mutator_set_hash
+            != b_prev
+                .mutator_set_accumulator_after(network)
+                .unwrap()
+                .hash()
+    );
 
     let new_kernel = TransactionKernelModifier::default()
         .mutator_set_hash(other_mutator_set_hash)
@@ -472,7 +489,7 @@ async fn block_with_coinbase_too_big_fails_2g(
     let mut b_new = fake_valid_successor_for_tests(&b_prev, ts, rness, network).await;
 
     let too_big_coinbase =
-        NativeCurrencyAmount::one_nau() + Block::block_subsidy(b_new.header().height);
+        NativeCurrencyAmount::one_nau() + Block::block_subsidy(network, b_new.header().height);
     let mut tx_kernel_big_coinbase =
         TransactionKernelProxy::from(b_new.kernel.body.transaction_kernel.clone());
     tx_kernel_big_coinbase.coinbase = Some(too_big_coinbase);
@@ -606,7 +623,7 @@ async fn bad_lustration_status_encoding_fails_parent_2n(
         .body
         .block_mmr_accumulator
         .append(b_prev.hash());
-    b_new.fix_mutator_set_fields(&b_prev);
+    b_new.fix_mutator_set_fields(&b_prev, network);
     b_new.set_lustration_status(LustrationStatus::default());
     let consensus_rule_set = ConsensusRuleSet::infer_from(network, b_new.header().height);
     b_new.set_appendix(BlockAppendix::new(BlockAppendix::mock_consensus_claims(
@@ -928,7 +945,7 @@ async fn block_spending_lustration_bound_inputs(
     // that the leaves exist and their indices fall in the batch the mutator
     // set is currently accumulating. The latter means the inputs can be
     // removed without any chunk-dictionary entries.
-    let parent_msa = parent.mutator_set_accumulator_after().unwrap();
+    let parent_msa = parent.mutator_set_accumulator_after(network).unwrap();
     let transparent_inputs = amounts
         .iter()
         .enumerate()
@@ -964,7 +981,7 @@ async fn block_spending_lustration_bound_inputs(
         .announcements(announcements)
         .modify(block.body().transaction_kernel.clone());
     block.set_transaction_kernel(transaction_kernel);
-    block.fix_mutator_set_fields(&parent);
+    block.fix_mutator_set_fields(&parent, network);
 
     // Adopting the parent's threshold verbatim keeps rule 2.q happy, so that
     // the lustrations themselves are what the validator complains about.
@@ -988,4 +1005,57 @@ async fn block_spending_lustration_bound_inputs(
     .await;
 
     (parent, block, now)
+}
+
+/// Baryon (docs/design/emission.md, 6.3): a block composed on a Baryon network
+/// claims the subsidy plus the release of its parent's pool, carries the pool
+/// that follows, and validates; with one nau more in its pool it fails 2.z.
+#[tokio::test]
+async fn baryon_pool_follows_from_the_parent_2z() {
+    use neptune_consensus::block::emission;
+    use rand::rngs::StdRng;
+    use rand::RngExt;
+    use rand::SeedableRng;
+
+    use crate::tests::shared::blocks::fake_valid_block_proposal_successor_for_test;
+
+    let network = Network::Baryon;
+    let mut rng = StdRng::seed_from_u64(5550051);
+    let genesis = Block::genesis(network);
+    let ts1 = genesis.header().timestamp + Timestamp::hours(1);
+    let mut parent =
+        fake_valid_block_proposal_successor_for_test(&genesis, ts1, rng.random(), network).await;
+    let parent_pool = NativeCurrencyAmount::coins(10);
+    parent.set_header_emission_pool(parent_pool);
+
+    let ts2 = ts1 + Timestamp::hours(1);
+    let block =
+        fake_valid_block_proposal_successor_for_test(&parent, ts2, rng.random(), network).await;
+    let height = block.header().height;
+    let subsidy = Block::block_subsidy(network, height);
+    let release = emission::pool_release(parent_pool);
+    assert_eq!(
+        subsidy.to_nau() + release.to_nau(),
+        block.coinbase_amount().to_nau()
+    );
+    let burn = emission::block_burn(&block.body().transaction_kernel).unwrap();
+    let expected =
+        emission::next_pool(parent_pool, subsidy, burn, block.coinbase_amount()).unwrap();
+    assert_eq!(Ok(expected), block.header().pow.emission_pool());
+
+    let rules = ConsensusRuleSet::infer_from(network, height);
+    cache_true_claims([BlockProgram::claim(
+        block.body(),
+        block.kernel.appendix(),
+        rules,
+    )])
+    .await;
+    assert_eq!(Ok(()), block.validate(&parent, ts2, network).await);
+
+    let mut off_by_one = block.clone();
+    off_by_one.set_header_emission_pool(NativeCurrencyAmount::from_nau(expected.to_nau() + 1));
+    assert_eq!(
+        Err(BlockValidationError::EmissionPoolMismatch),
+        off_by_one.validate(&parent, ts2, network).await
+    );
 }

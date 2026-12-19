@@ -1,3 +1,5 @@
+# Modified by the Baryon project, 2026: homepage and repository point at Baryon.
+
 [package]
 name = "neptune-database"
 description = "LevelDB-backed async storage layer (schema, vectors, maps) used by neptune-cash"
@@ -7,8 +9,8 @@ version = "0.21.0"
 edition = "2021"
 license = "Apache-2.0"
 
-homepage = "https://neptune.cash/"
-repository = "https://github.com/Neptune-Crypto/neptune-core/"
+homepage = "https://github.com/FlowModeDev/baryon"
+repository = "https://github.com/FlowModeDev/baryon"
 
 [features]
 # exposes internal accessors (e.g. SimpleRustyStorage::db) needed by

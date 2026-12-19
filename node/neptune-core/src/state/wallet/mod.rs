@@ -1,3 +1,7 @@
+// Modified by the Baryon project, 2026: the mutator set after a
+// block takes the network, whose burn may reduce the guesser's reward
+// (docs/design/emission.md, 2.3).
+
 pub mod input_candidate;
 pub(crate) mod migrate_db;
 pub(crate) mod monitored_utxo;
@@ -432,7 +436,9 @@ mod tests {
                 let maintain_mps = true;
                 alice
                     .update_wallet_state_with_new_block(
-                        &previous_block.mutator_set_accumulator_after().unwrap(),
+                        &previous_block
+                            .mutator_set_accumulator_after(network)
+                            .unwrap(),
                         &next_block,
                         maintain_mps,
                     )
@@ -452,7 +458,7 @@ mod tests {
                 .unwrap();
             assert!(
                 next_block
-                    .mutator_set_accumulator_after()
+                    .mutator_set_accumulator_after(network)
                     .unwrap()
                     .verify(Tip5::hash(&genesis_block_utxo), &ms_membership_proof),
                 "Membership proof must be valid after updating wallet state with generated blocks"
@@ -502,7 +508,9 @@ mod tests {
         let maintain_mps = true;
         alice_wallet
             .update_wallet_state_with_new_block(
-                &genesis_block.mutator_set_accumulator_after().unwrap(),
+                &genesis_block
+                    .mutator_set_accumulator_after(network)
+                    .unwrap(),
                 &block_1,
                 maintain_mps,
             )
@@ -541,7 +549,7 @@ mod tests {
                 )
             });
         assert!(items_and_msmps_block1.clone().all(|(item, msmp)| block_1
-            .mutator_set_accumulator_after()
+            .mutator_set_accumulator_after(network)
             .unwrap()
             .verify(item, &msmp)));
 
@@ -553,21 +561,21 @@ mod tests {
         // TODO: Is this assertion correct? Do we need to check if an auth path
         // is empty?
         assert!(!items_and_msmps_block1.clone().all(|(item, msmp)| block_3
-            .mutator_set_accumulator_after()
+            .mutator_set_accumulator_after(network)
             .unwrap()
             .verify(item, &msmp)));
 
         // Verify that the membership proof is valid *after* running the updater
         alice_wallet
             .update_wallet_state_with_new_block(
-                &block_1.mutator_set_accumulator_after().unwrap(),
+                &block_1.mutator_set_accumulator_after(network).unwrap(),
                 &block_2,
                 maintain_mps,
             )
             .await;
         alice_wallet
             .update_wallet_state_with_new_block(
-                &block_2.mutator_set_accumulator_after().unwrap(),
+                &block_2.mutator_set_accumulator_after(network).unwrap(),
                 &block_3,
                 maintain_mps,
             )
@@ -588,7 +596,7 @@ mod tests {
                 )
             });
         assert!(items_and_msmps_block3.clone().all(|(item, msmp)| block_3
-            .mutator_set_accumulator_after()
+            .mutator_set_accumulator_after(network)
             .unwrap()
             .verify(item, &msmp)));
     }
@@ -837,7 +845,7 @@ mod tests {
                 .unwrap();
             assert!(
                 block_1
-                    .mutator_set_accumulator_after()
+                    .mutator_set_accumulator_after(network)
                     .unwrap()
                     .verify(item, &msmp),
                 "All membership proofs must be valid after block 1"
@@ -890,7 +898,7 @@ mod tests {
                 .unwrap();
             assert!(
                 last_block_in_spree
-                    .mutator_set_accumulator_after()
+                    .mutator_set_accumulator_after(network)
                     .unwrap()
                     .verify(item, &msmp),
                 "All membership proofs must be valid after this block"
@@ -946,7 +954,7 @@ mod tests {
             let item = Tip5::hash(&utxo.utxo);
             assert!(
                 block_2_b
-                    .mutator_set_accumulator_after()
+                    .mutator_set_accumulator_after(network)
                     .unwrap()
                     .verify(item, utxo.mutator_set_mp()),
                 "All membership proofs must be valid after block 2b fork"
@@ -976,7 +984,7 @@ mod tests {
             let item = Tip5::hash(&utxo.utxo);
             assert!(
                 first_block_after_spree
-                    .mutator_set_accumulator_after()
+                    .mutator_set_accumulator_after(network)
                     .unwrap()
                     .verify(item, utxo.mutator_set_mp()),
                 "All membership proofs must be valid after first block of continued spree"
@@ -1091,7 +1099,7 @@ mod tests {
             let item = Tip5::hash(&utxo.utxo);
             assert!(
                 block_3_b
-                    .mutator_set_accumulator_after()
+                    .mutator_set_accumulator_after(network)
                     .unwrap()
                     .verify(item, utxo.mutator_set_mp()),
                 "All membership proofs of unspent UTXOs must be valid after block 3b"
@@ -1125,7 +1133,7 @@ mod tests {
             let item = Tip5::hash(&utxo.utxo);
             assert!(
                 second_block_after_spree
-                    .mutator_set_accumulator_after()
+                    .mutator_set_accumulator_after(network)
                     .unwrap()
                     .verify(item, utxo.mutator_set_mp()),
                 "All membership proofs of unspent UTXOs must be valid after block on longest chain"
@@ -1393,8 +1401,9 @@ mod tests {
             amount: NativeCurrencyAmount,
         ) -> Block {
             let light_state = gsl.lock_guard().await.chain.light_state_clone();
+            let network = gsl.cli().network;
             let tx = tx_with_expenditure(gsl, amount).await;
-            invalid_block_with_transaction(light_state.tip(), tx)
+            invalid_block_with_transaction(light_state.tip(), tx, network)
         }
 
         /// Return a btransaction with an expenditure from the provided global

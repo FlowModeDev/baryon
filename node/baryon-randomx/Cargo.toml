@@ -1,0 +1,28 @@
+# Added by the Baryon project, 2026.
+
+[package]
+name = "baryon-randomx"
+description = "RandomX proof-of-work hashing for the Baryon networks: the reference implementation, vendored unmodified, behind a minimal safe wrapper"
+
+version = "0.1.0"
+edition = "2021"
+
+# The wrapper is Apache-2.0, like the rest of the node. The vendored RandomX
+# tree is BSD-3-Clause and carries code under CC0; see THIRD-PARTY-NOTICES.md.
+license = "Apache-2.0 AND BSD-3-Clause AND CC0-1.0"
+
+publish = false
+build = "build.rs"
+
+# No `links` key: it would let a cargo configuration table stand in for the
+# build script, and with it for the check of the vendored tree.
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"
+cmake = "0.1"
+sha2 = "0.10"
+
+[lints]
+workspace = true

@@ -483,6 +483,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "baryon-randomx"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "cmake",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "base-x"
 version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3949,6 +3958,7 @@ dependencies = [
  "arbitrary",
  "assert2",
  "async-trait",
+ "baryon-randomx",
  "bincode",
  "clap",
  "clienter",

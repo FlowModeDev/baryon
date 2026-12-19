@@ -1,3 +1,5 @@
+# Modified by the Baryon project, 2026: homepage and repository point at Baryon.
+
 [package]
 name = "neptune-p2p"
 description = "Neptune peer-to-peer protocol types: the PeerMessage wire enum, handshake/transfer payloads, peer identity and standing, and sync-challenge types"
@@ -6,8 +8,8 @@ version = "0.21.0"
 edition = "2024"
 license = "Apache-2.0"
 
-homepage = "https://neptune.cash/"
-repository = "https://github.com/Neptune-Crypto/neptune-core/"
+homepage = "https://github.com/FlowModeDev/baryon"
+repository = "https://github.com/FlowModeDev/baryon"
 
 [features]
 # implements arbitrary::Arbitrary for various types

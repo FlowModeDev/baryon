@@ -1,3 +1,7 @@
+// Modified by the Baryon project, 2026: the helpers take the
+// network, whose burn may change the mutator set after a block
+// (docs/design/emission.md, 2.3).
+
 //! Test-support constructors for blocks with invalid proofs.
 
 use neptune_mutator_set::addition_record::AdditionRecord;
@@ -43,7 +47,13 @@ pub fn block_mmra_with_num_leafs(num_leafs: u64, mut peaks: Vec<Digest>) -> MmrA
     MmrAccumulator::init(peaks, num_leafs)
 }
 
-pub fn invalid_block_with_tx_kernel(previous_block: &Block, tx_kernel: TransactionKernel) -> Block {
+/// Baryon: on the given network, whose burn may change the mutator set
+/// after the previous block.
+pub fn invalid_block_with_tx_kernel(
+    previous_block: &Block,
+    tx_kernel: TransactionKernel,
+    network: Network,
+) -> Block {
     // 60s min block time on main and testnet
     let minimum_block_time = Timestamp::seconds(60);
     let timestamp = Timestamp::max(
@@ -63,7 +73,9 @@ pub fn invalid_block_with_tx_kernel(previous_block: &Block, tx_kernel: Transacti
         difficulty,
     };
 
-    let mut next_mutator_set = previous_block.mutator_set_accumulator_after().unwrap();
+    let mut next_mutator_set = previous_block
+        .mutator_set_accumulator_after(network)
+        .unwrap();
     let mut block_mmr = previous_block.kernel.body.block_mmr_accumulator.clone();
     block_mmr.append(previous_block.hash());
 
@@ -87,8 +99,12 @@ pub fn invalid_block_with_tx_kernel(previous_block: &Block, tx_kernel: Transacti
 /// Create a block containing the supplied transaction.
 ///
 /// The returned block has an invalid block proof.
-pub fn invalid_block_with_transaction(previous_block: &Block, transaction: Transaction) -> Block {
-    invalid_block_with_tx_kernel(previous_block, transaction.kernel)
+pub fn invalid_block_with_transaction(
+    previous_block: &Block,
+    transaction: Transaction,
+    network: Network,
+) -> Block {
+    invalid_block_with_tx_kernel(previous_block, transaction.kernel, network)
 }
 
 pub fn invalid_empty_block_with_proof_size(
@@ -118,7 +134,10 @@ pub fn invalid_empty_block_with_num_outputs(
     let tx = make_mock_transaction_with_mutator_set_hash_and_timestamp(
         vec![],
         outputs,
-        predecessor.mutator_set_accumulator_after().unwrap().hash(),
+        predecessor
+            .mutator_set_accumulator_after(network)
+            .unwrap()
+            .hash(),
         timestamp,
     );
     let tx = BlockTransaction::upgrade(tx);
@@ -133,7 +152,10 @@ pub fn invalid_empty_block_with_timestamp(
     let tx = make_mock_transaction_with_mutator_set_hash_and_timestamp(
         vec![],
         vec![],
-        predecessor.mutator_set_accumulator_after().unwrap().hash(),
+        predecessor
+            .mutator_set_accumulator_after(network)
+            .unwrap()
+            .hash(),
         timestamp,
     );
     let tx = BlockTransaction::upgrade(tx);
@@ -222,7 +244,10 @@ pub fn invalid_empty_block_with_announcements(
     let tx = make_mock_transaction_with_mutator_set_hash(
         vec![],
         vec![],
-        predecessor.mutator_set_accumulator_after().unwrap().hash(),
+        predecessor
+            .mutator_set_accumulator_after(network)
+            .unwrap()
+            .hash(),
     );
     let kernel = TransactionKernelModifier::default()
         .announcements(announcements)

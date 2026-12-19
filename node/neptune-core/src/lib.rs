@@ -1,3 +1,9 @@
+// Modified by the Baryon project, 2026: on networks whose proof of
+// work is RandomX, the node starts RandomX with its self-check and refuses to
+// run on a stored tip without valid work; on the Baryon networks it refuses a
+// data directory whose chain has another genesis block; it does not run the
+// Baryon main network, which has not launched.
+
 // recursion limit for macros (e.g. triton_asm!)
 #![recursion_limit = "2048"]
 #![deny(clippy::shadow_unrelated)]
@@ -41,6 +47,7 @@ pub mod bench_helpers;
 use std::env;
 use std::path::PathBuf;
 
+use anyhow::bail;
 use anyhow::Context;
 use anyhow::Result;
 use application::config::cli_args;
@@ -52,11 +59,13 @@ use futures::Future;
 use futures::StreamExt;
 use itertools::Itertools;
 use neptune_archive::archival_state::ArchivalState;
+use neptune_consensus::block::randomx_pow;
 use neptune_consensus::block::Block;
 use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
 use neptune_locks::tokio as sync_tokio;
 use neptune_p2p::peer::handshake_data::HandshakeData;
 use neptune_primitives::data_directory::DataDirectory;
+use neptune_primitives::network::Network;
 use neptune_wallet::wallet_entropy::WalletEntropy;
 use neptune_wallet::wallet_file::WalletFileContext;
 use prelude::tasm_lib;
@@ -118,6 +127,51 @@ pub fn display_banner() {
     println!("{}", NEPTUNE_BANNER);
 }
 
+/// Baryon: the main network has not launched. Its genesis block and launch
+/// date in this code are placeholders: it waits for 6-12 months without a
+/// soundness advisory for Triton VM and for an external audit (the
+/// repository's README.md), and the release that sets them lifts this
+/// refusal. Until then the node does not run it, so that no chain starts
+/// under its name from this code.
+fn refuse_unlaunched_network(network: Network) -> Result<()> {
+    if network == Network::Baryon {
+        bail!(
+            "the {network} main network has not launched: its genesis block and launch date \
+             in this release are placeholders. Run a test network instead, for example \
+             --network baryon-testnet-mock"
+        );
+    }
+    Ok(())
+}
+
+/// Baryon: where the proof of work is RandomX, starts the RandomX engine, which
+/// first checks itself against the official test vectors. A node whose check
+/// fails, or that would hash with the stand-in of tests, does not run
+/// (docs/design/randomx.md, D6 and D13).
+fn start_randomx(network: Network) -> Result<()> {
+    if !network.uses_randomx() {
+        return Ok(());
+    }
+    if network == Network::Baryon && randomx_pow::stand_in_is_compiled() {
+        bail!(
+            "this build holds the stand-in that tests use in the place of RandomX: it does \
+             not run {network}"
+        );
+    }
+
+    let engine = randomx_pow::start_engine()
+        .map_err(|error| anyhow::anyhow!("RandomX did not start: {error}"))?;
+    info!(
+        "RandomX passed its self-check and runs with {}.",
+        engine.implementation
+    );
+    if let Some(reason) = engine.jit_refused {
+        warn!("RandomX runs without its JIT compiler, which this system refused: {reason}");
+    }
+
+    Ok(())
+}
+
 pub async fn initialize(
     mut cli_args: cli_args::Args,
     injected_wallet_entropy: Option<WalletEntropy>,
@@ -130,7 +184,9 @@ pub async fn initialize(
     cli_args.second_parse()?;
     let cli_args = cli_args;
 
+    refuse_unlaunched_network(cli_args.network)?;
     info!("Starting neptune-core node on {}.", cli_args.network);
+    start_randomx(cli_args.network)?;
 
     // Get data directory (wallet, block database), create one if none exists
     let data_directory = DataDirectory::get(cli_args.data_dir.clone(), cli_args.network)?;
@@ -162,6 +218,31 @@ pub async fn initialize(
         .archival_state_mut()
         .recover()
         .await?;
+
+    // Baryon: the genesis of a test network changes while the project is under
+    // way; a data directory of another genesis is refused, not continued.
+    if cli_args.network.is_baryon_family() {
+        let state = global_state_lock.lock_guard().await;
+        if state.chain.is_archival_node() {
+            let stored_genesis = state
+                .chain
+                .archival_state()
+                .archival_block_mmr
+                .ammr()
+                .try_get_leaf(0)
+                .await;
+            let genesis = Block::genesis(cli_args.network).hash();
+            if stored_genesis.is_some_and(|stored| stored != genesis) {
+                bail!(
+                    "the data directory {} holds a chain of another genesis block than this \
+                     build's for {}. To start anew, move its \"databases\" and \"blocks\" \
+                     directories away; keep \"wallet\", which holds the wallet's secret.",
+                    data_directory.root_dir_path().display(),
+                    cli_args.network,
+                );
+            }
+        }
+    }
 
     // Construct the broadcast channel to communicate from the main task to peer tasks
     let (main_to_peer_broadcast_tx, _main_to_peer_broadcast_rx) =
@@ -213,6 +294,25 @@ pub async fn initialize(
             panic!("Could not roll back to checkpoint {threshold}. Fatal error: {e}.");
         }
         info!("Rollback succeeded.");
+    }
+
+    // Baryon: where the proof of work is RandomX, the block proof checked above
+    // does not vouch for the work (docs/design/randomx.md, D11 and D14).
+    if cli_args.network.uses_randomx() {
+        let state = global_state_lock.lock_guard().await;
+        let stored_tip = state.chain.tip();
+        let height = stored_tip.header().height;
+        if !height.is_genesis() && !stored_tip.has_own_proof_of_work(cli_args.network) {
+            bail!(
+                "the stored tip, block {} at height {height}, has no valid RandomX work: the \
+                 data directory {} possibly holds blocks of an earlier rule. To start this \
+                 network anew, move its \"databases\" and \"blocks\" directories away; keep \
+                 \"wallet\", which holds the wallet's secret.",
+                stored_tip.hash().to_hex(),
+                data_directory.root_dir_path().display(),
+            );
+        }
+        randomx_pow::pin_next_block(cli_args.network, height);
     }
 
     if !cli_args.triton_vm_env_vars.is_empty() {
@@ -727,4 +827,23 @@ pub(crate) fn copy_dir_recursive(source: &PathBuf, destination: &PathBuf) -> std
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod unlaunched_network_tests {
+    use super::*;
+
+    #[test]
+    fn the_baryon_main_network_is_refused_and_every_other_network_runs() {
+        assert!(refuse_unlaunched_network(Network::Baryon).is_err());
+        for network in [
+            Network::BaryonTestnetMock,
+            Network::Main,
+            Network::TestnetMock,
+            Network::RegTest,
+            Network::Testnet(0),
+        ] {
+            assert!(refuse_unlaunched_network(network).is_ok(), "{network}");
+        }
+    }
 }

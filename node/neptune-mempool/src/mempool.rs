@@ -1,3 +1,9 @@
+// Modified by the Baryon project, 2026: the mempool knows its
+// network, whose burn may change the mutator set after a block
+// (docs/design/emission.md, 2.3); on the Baryon networks it refuses a
+// transaction or a link whose fee does not pay its burn (docs/design/emission.md,
+// 2.4).
+
 //! An implementation of a mempool to store broadcast transactions waiting to be
 //! mined.
 //!
@@ -19,6 +25,7 @@ use bytesize::ByteSize;
 use get_size2::GetSize;
 use itertools::Itertools;
 use neptune_consensus::block::Block;
+use neptune_consensus::block::emission;
 use neptune_consensus::block::validity::swbf_update::leaf::CorrectSwbfUpdate;
 use neptune_consensus::block::validity::swbf_update::leaf::CorrectSwbfUpdateWitness;
 use neptune_consensus::chaintx::link_tx::LinkTx;
@@ -222,6 +229,10 @@ pub struct Mempool {
     /// self-initiated single-proof backed transactions should be updated when
     /// a new block is processed.
     tx_proving_capability: TxProvingCapability,
+
+    /// Baryon: the network of the chain, whose burn may change the mutator
+    /// set after a block (docs/design/emission.md, 2.3).
+    network: Network,
 
     /// A list of single-proof backed transactions that were removed from the
     /// mempool because they were inputs to a merge. So they are not in the
@@ -605,6 +616,7 @@ impl Mempool {
         max_total_size: ByteSize,
         tx_proving_capability: TxProvingCapability,
         tip: &Block,
+        network: Network,
     ) -> Self {
         let table = Default::default();
         let fee_densities = Default::default();
@@ -612,7 +624,7 @@ impl Mempool {
         let max_total_size = max_total_size.0.try_into().unwrap();
         let tip_digest = tip.hash();
         let tip_mutator_set_hash = tip
-            .mutator_set_accumulator_after()
+            .mutator_set_accumulator_after(network)
             .expect("Provided block must have mutator set after")
             .hash();
         let merge_input_cache = MergeInputCache::default();
@@ -625,6 +637,7 @@ impl Mempool {
             tip_digest,
             tip_mutator_set_hash,
             tx_proving_capability,
+            network,
             merge_input_cache,
             upgrade_failures: HashSet::default(),
             #[cfg(any(test, feature = "test-helpers"))]
@@ -660,7 +673,7 @@ impl Mempool {
     /// after.
     fn set_sync_labels(&mut self, tip: &Block) -> anyhow::Result<()> {
         self.tip_digest = tip.hash();
-        self.tip_mutator_set_hash = tip.mutator_set_accumulator_after()?.hash();
+        self.tip_mutator_set_hash = tip.mutator_set_accumulator_after(self.network)?.hash();
         Ok(())
     }
 
@@ -1296,6 +1309,13 @@ impl Mempool {
     ///   0 events: tx not added because it is worth less to a composer than
     ///             the older conflicting txs.
     pub fn insert(&mut self, new_tx: Transaction, priority: UpgradePriority) -> Vec<MempoolEvent> {
+        // Baryon: a transaction whose fee does not pay its burn cannot be
+        // mined; the relay policy refuses it first, and so does the mempool.
+        if !emission::tx_pays_its_burn(self.network, &new_tx.kernel) {
+            debug!("Attempted to insert transaction whose fee does not pay its burn.");
+            return vec![];
+        }
+
         let conflicts: HashMap<TransactionKernelId, &AnyTx> = self
             .transactions_in_conflict_with(&new_tx.kernel)
             .map(|(txkid, mptx)| (*txkid, &mptx.transaction))
@@ -1469,6 +1489,12 @@ impl Mempool {
         priority: UpgradePriority,
     ) -> Vec<MempoolEvent> {
         let txid = new_link.txid();
+
+        // Baryon: as for `insert`.
+        if !emission::tx_pays_its_burn(self.network, &new_link.kernel.kernel) {
+            debug!("Attempted to insert link transaction whose fee does not pay its burn.");
+            return vec![];
+        }
 
         if !self.contains_outputs(&new_link.kernel.thruputs) {
             debug!("Attempted to insert link transaction with unknown thruputs.");
@@ -2456,11 +2482,15 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::ProofCollection,
             sync_block,
+            Network::Main,
         );
 
         let mut rng = rand::rng();
 
-        let mutator_set_hash = sync_block.mutator_set_accumulator_after().unwrap().hash();
+        let mutator_set_hash = sync_block
+            .mutator_set_accumulator_after(Network::Main)
+            .unwrap()
+            .hash();
         let txs = make_plenty_mock_transaction_supported_by_primitive_witness(num_txs);
         for mut tx in txs {
             let proof_type = match rng.random_range(0..=2) {
@@ -2494,9 +2524,13 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::ProofCollection,
             sync_block,
+            Network::Main,
         );
         let txs = make_plenty_mock_transaction_supported_by_invalid_single_proofs(num_txs);
-        let mutator_set_hash = sync_block.mutator_set_accumulator_after().unwrap().hash();
+        let mutator_set_hash = sync_block
+            .mutator_set_accumulator_after(Network::Main)
+            .unwrap()
+            .hash();
         for mut tx in txs {
             tx.kernel = TransactionKernelModifier::default()
                 .mutator_set_hash(mutator_set_hash)
@@ -2517,6 +2551,7 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::SingleProof,
             &genesis_block,
+            Network::Main,
         );
         let [tx_a, tx_b] = make_plenty_mock_transaction_supported_by_invalid_single_proofs(2)
             .try_into()
@@ -2559,6 +2594,7 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::SingleProof,
             &genesis_block,
+            Network::Main,
         );
         let [tx_a, tx_b] = make_plenty_mock_transaction_supported_by_invalid_single_proofs(2)
             .try_into()
@@ -2624,6 +2660,7 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::SingleProof,
             &Block::genesis(Network::Main),
+            Network::Main,
         );
         mempool.set_tip_mutator_set_hash(mutator_set_hash);
         mempool.insert(part.clone(), UpgradePriority::Irrelevant);
@@ -2648,7 +2685,7 @@ mod tests {
         let network = Network::Main;
         let genesis_block = Block::genesis(network);
         let mutator_set_hash = genesis_block
-            .mutator_set_accumulator_after()
+            .mutator_set_accumulator_after(network)
             .unwrap()
             .hash();
 
@@ -2705,6 +2742,7 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::ProofCollection,
             &genesis_block,
+            network,
         );
 
         let txs = make_plenty_mock_transaction_supported_by_primitive_witness(2);
@@ -2851,7 +2889,7 @@ mod tests {
         let network = Network::Main;
         let genesis_block = Block::genesis(network);
         let mutator_set_hash = genesis_block
-            .mutator_set_accumulator_after()
+            .mutator_set_accumulator_after(network)
             .unwrap()
             .hash();
 
@@ -2860,6 +2898,7 @@ mod tests {
                 ByteSize::gb(1),
                 TxProvingCapability::ProofCollection,
                 &genesis_block,
+                network,
             );
             let mut txs = make_plenty_mock_transaction_supported_by_invalid_single_proofs(i);
 
@@ -2910,13 +2949,14 @@ mod tests {
         let network = Network::Main;
         let genesis_block = Block::genesis(network);
         let mutator_set_hash = genesis_block
-            .mutator_set_accumulator_after()
+            .mutator_set_accumulator_after(network)
             .unwrap()
             .hash();
         let mut mempool = Mempool::new(
             ByteSize::gb(1),
             TxProvingCapability::ProofCollection,
             &genesis_block,
+            network,
         );
 
         let now = Timestamp::now();
@@ -2961,13 +3001,14 @@ mod tests {
         let network = Network::Main;
         let genesis_block = Block::genesis(network);
         let mutator_set_hash = genesis_block
-            .mutator_set_accumulator_after()
+            .mutator_set_accumulator_after(network)
             .unwrap()
             .hash();
         let mut mempool = Mempool::new(
             ByteSize::gb(1),
             TxProvingCapability::ProofCollection,
             &genesis_block,
+            network,
         );
 
         let admitted_at = Timestamp::now();
@@ -3037,6 +3078,7 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::ProofCollection,
             &genesis_block,
+            network,
         );
 
         let now = Timestamp::now();
@@ -3083,6 +3125,7 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::ProofCollection,
             &genesis_block,
+            network,
         );
         assert!(
             mempool.is_empty(),
@@ -3115,6 +3158,7 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::ProofCollection,
             &genesis_block,
+            Network::Main,
         );
 
         let now = Timestamp::now();
@@ -3153,10 +3197,11 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::SingleProof,
             &genesis_block,
+            network,
         );
 
         let mutator_set_hash = genesis_block
-            .mutator_set_accumulator_after()
+            .mutator_set_accumulator_after(network)
             .unwrap()
             .hash();
         for mut tx in txs {
@@ -3266,6 +3311,7 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::SingleProof,
             &Block::genesis(Network::Testnet(42)),
+            Network::Main,
         );
         mempool.tip_mutator_set_hash = mutator_set_hash;
         mempool.insert(filler.clone(), UpgradePriority::Irrelevant);
@@ -3338,6 +3384,7 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::SingleProof,
             &Block::genesis(Network::Testnet(42)),
+            Network::Main,
         );
         mempool.tip_mutator_set_hash = mutator_set_hash;
         mempool.insert(a.clone(), UpgradePriority::Irrelevant);
@@ -3397,6 +3444,7 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::SingleProof,
             &Block::genesis(Network::Testnet(42)),
+            Network::Main,
         );
         mempool.tip_mutator_set_hash = mutator_set_hash;
         mempool.insert(a.clone(), UpgradePriority::Irrelevant);
@@ -3495,6 +3543,7 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::SingleProof,
             &Block::genesis(Network::Testnet(42)),
+            Network::Main,
         );
         mempool.tip_mutator_set_hash = mutator_set_hash;
         for tx in [&merged, &outputs_only, &paying, &underpaying] {
@@ -3563,6 +3612,7 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::ProofCollection,
             &genesis_block,
+            Network::Main,
         );
         mempool.tip_mutator_set_hash = mutator_set_hash;
         for tx in txs.clone() {
@@ -3623,6 +3673,7 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::ProofCollection,
             &genesis_block,
+            network,
         );
 
         for tx in txs {
@@ -3660,6 +3711,7 @@ mod tests {
             max_size,
             TxProvingCapability::ProofCollection,
             &genesis_block,
+            network,
         );
         for tx in txs.clone() {
             mempool.insert(tx, UpgradePriority::Irrelevant);
@@ -3691,6 +3743,7 @@ mod tests {
             ByteSize::mb(3),
             TxProvingCapability::ProofCollection,
             &genesis_block,
+            network,
         );
 
         let num_insertions = 7;
@@ -3774,6 +3827,7 @@ mod tests {
                 ByteSize::gb(1),
                 TxProvingCapability::SingleProof,
                 &Block::genesis(Network::Main),
+                Network::Main,
             );
             mempool.set_tip_mutator_set_hash(kernel.mutator_set_hash);
             mempool.insert(tx, UpgradePriority::Irrelevant);
@@ -3805,6 +3859,7 @@ mod tests {
                 ByteSize::gb(1),
                 TxProvingCapability::SingleProof,
                 &Block::genesis(Network::Main),
+                Network::Main,
             );
             mempool.insert(tx, UpgradePriority::Irrelevant);
             if has_synced_mutator_set {
@@ -3945,6 +4000,7 @@ mod tests {
                 ByteSize::gb(1),
                 TxProvingCapability::SingleProof,
                 &Block::genesis(Network::Main),
+                Network::Main,
             );
             mempool.insert(tx_a.clone(), upgrade_priority_a);
             mempool.insert(tx_b.clone(), upgrade_priority_b);
@@ -3973,13 +4029,14 @@ mod tests {
             let network = Network::Main;
             let genesis_block = Block::genesis(network);
             let mutator_set_hash = genesis_block
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(network)
                 .unwrap()
                 .hash();
             let mut mempool = Mempool::new(
                 ByteSize::gb(1),
                 TxProvingCapability::ProofCollection,
                 &genesis_block,
+                network,
             );
 
             // The first transaction is the one seeking a partner. The second
@@ -4022,13 +4079,14 @@ mod tests {
             let network = Network::Main;
             let genesis_block = Block::genesis(network);
             let mutator_set_hash = genesis_block
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(network)
                 .unwrap()
                 .hash();
             let mut mempool = Mempool::new(
                 ByteSize::gb(1),
                 TxProvingCapability::ProofCollection,
                 &genesis_block,
+                network,
             );
 
             // Only the last two are worth merging.
@@ -4080,13 +4138,14 @@ mod tests {
             let network = Network::Main;
             let genesis_block = Block::genesis(network);
             let mutator_set_hash = genesis_block
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(network)
                 .unwrap()
                 .hash();
             let mut mempool = Mempool::new(
                 ByteSize::gb(1),
                 TxProvingCapability::ProofCollection,
                 &genesis_block,
+                network,
             );
 
             let now = Timestamp::now();
@@ -4127,13 +4186,14 @@ mod tests {
             let network = Network::Main;
             let genesis_block = Block::genesis(network);
             let mutator_set_hash = genesis_block
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(network)
                 .unwrap()
                 .hash();
             let mut mempool = Mempool::new(
                 ByteSize::gb(1),
                 TxProvingCapability::ProofCollection,
                 &genesis_block,
+                network,
             );
 
             // The first transaction is the one seeking a partner, the other
@@ -4245,6 +4305,7 @@ mod tests {
                 ByteSize::gb(1),
                 TxProvingCapability::SingleProof,
                 &genesis_block,
+                Network::Main,
             );
 
             // First insert original transaction, then updated which should
@@ -4344,7 +4405,7 @@ mod tests {
             // to match the genesis tip, so the transactions count as unsynced.
             let genesis_block = Block::genesis(Network::Main);
             let genesis_ms_hash = genesis_block
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(Network::Main)
                 .unwrap()
                 .hash();
             let [own_pw, foreign_pw] = pws;
@@ -4384,6 +4445,7 @@ mod tests {
                 ByteSize::gb(1),
                 TxProvingCapability::SingleProof,
                 &genesis_block,
+                Network::Main,
             );
 
             // We initiated `own_tx`, so it enters the mempool as `Critical`.
@@ -4448,13 +4510,14 @@ mod tests {
         fn genesis_mempool() -> (Mempool, Digest) {
             let genesis_block = Block::genesis(Network::Main);
             let mutator_set_hash = genesis_block
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(Network::Main)
                 .unwrap()
                 .hash();
             let mempool = Mempool::new(
                 ByteSize::gb(1),
                 TxProvingCapability::ProofCollection,
                 &genesis_block,
+                Network::Main,
             );
 
             (mempool, mutator_set_hash)
@@ -4750,6 +4813,7 @@ mod tests {
                 ByteSize::gb(1),
                 TxProvingCapability::SingleProof,
                 &genesis_block,
+                network,
             );
 
             let [tx_a, tx_b, predecessor_base] =
@@ -4842,6 +4906,7 @@ mod tests {
                 ByteSize::gb(1),
                 TxProvingCapability::ProofCollection,
                 &genesis_block,
+                network,
             );
 
             let [tx_a, tx_b, tx_c, predecessor_base] =
@@ -4963,6 +5028,7 @@ mod tests {
                 ByteSize::gb(1),
                 TxProvingCapability::ProofCollection,
                 &genesis_block,
+                network,
             );
 
             let [tx_a, tx_b, predecessor_base] =
@@ -4989,7 +5055,7 @@ mod tests {
                 vec![],
                 vec![mined_thruput],
                 genesis_block
-                    .mutator_set_accumulator_after()
+                    .mutator_set_accumulator_after(network)
                     .unwrap()
                     .hash(),
                 block_timestamp,
@@ -5017,6 +5083,52 @@ mod tests {
                 e,
                 MempoolEvent::RemoveTx(kernel) if *kernel == doomed.kernel.kernel
             )));
+        }
+    }
+
+    /// Baryon (docs/design/emission.md, 2.4): the mempool of a Baryon network
+    /// refuses a transaction whose fee is one nau below `beta * w` and keeps
+    /// one whose fee pays it; the mempool of an upstream network keeps both.
+    #[apply(shared_tokio_runtime)]
+    async fn baryon_mempool_refuses_a_fee_below_the_burn() {
+        use neptune_consensus::block::emission;
+
+        let tx = make_plenty_mock_transaction_supported_by_primitive_witness(1)
+            .pop()
+            .unwrap();
+        let floor = emission::tx_min_burn_fee(&tx.kernel).unwrap();
+        assert!(floor > NativeCurrencyAmount::zero());
+        let with_fee = |fee: NativeCurrencyAmount| {
+            let mut tx = tx.clone();
+            tx.kernel = TransactionKernelModifier::default()
+                .fee(fee)
+                .modify(tx.kernel);
+            tx
+        };
+        let short = with_fee(NativeCurrencyAmount::from_nau(floor.to_nau() - 1));
+        let paid = with_fee(floor);
+
+        for (network, keeps_short) in [
+            (Network::BaryonTestnetMock, false),
+            (Network::Baryon, false),
+            (Network::Main, true),
+        ] {
+            let genesis = Block::genesis(network);
+            for (tx, kept) in [(&short, keeps_short), (&paid, true)] {
+                let mut mempool = Mempool::new(
+                    ByteSize::gb(1),
+                    TxProvingCapability::ProofCollection,
+                    &genesis,
+                    network,
+                );
+                mempool.insert(tx.clone(), UpgradePriority::Irrelevant);
+                assert_eq!(
+                    kept,
+                    mempool.contains(tx.kernel.txid()),
+                    "{network}, fee {}",
+                    tx.kernel.fee
+                );
+            }
         }
     }
 }

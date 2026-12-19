@@ -1,3 +1,10 @@
+// Modified by the Baryon project, 2026: a new tip pins the RandomX
+// cache of the next block's key; the block subsidy takes the network
+// (docs/design/emission.md, 1.4); on the Baryon networks the guesser's
+// reward is the fee minus the burn, and the node records none of its own
+// transactions whose fee does not pay its burn (docs/design/emission.md, 2.3,
+// 2.4).
+
 pub mod block_selector;
 pub mod blockchain_state;
 pub mod claim_error;
@@ -41,8 +48,10 @@ use mining::mining_status::GuessingWorkInfo;
 use mining::mining_status::MiningStatus;
 use neptune_consensus::block::block_header::BlockHeader;
 use neptune_consensus::block::block_header::BlockHeaderWithBlockHashWitness;
+use neptune_consensus::block::emission;
 use neptune_consensus::block::guesser_receiver_data::GuesserReceiverData;
 use neptune_consensus::block::mutator_set_update::MutatorSetUpdate;
+use neptune_consensus::block::randomx_pow;
 use neptune_consensus::block::Block;
 use neptune_consensus::block::ComposerWitness;
 use neptune_consensus::chaintx::link_tx::LinkTx;
@@ -80,6 +89,7 @@ use neptune_primitives::announcement_flag::AnnouncementFlag;
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::difficulty_control::ProofOfWork;
+use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
 use neptune_wallet::address::encrypted_utxo_notification::EncryptedUtxoNotification;
 use neptune_wallet::address::ReceivingAddress;
@@ -318,7 +328,7 @@ impl GlobalStateLock {
         guesses_per_second: Option<u64>,
     ) {
         let now = SystemTime::now();
-        let block_info = GuessingWorkInfo::new(now, block, guesses_per_second);
+        let block_info = GuessingWorkInfo::new(now, block, guesses_per_second, self.cli().network);
         self.lock_guard_mut().await.mining_state.mining_status = MiningStatus::Guessing(block_info);
         tracing::debug!("set mining status: guessing");
     }
@@ -486,6 +496,7 @@ impl GlobalStateLock {
         tx_artifacts
             .verify(gsm.cli().network, consensus_rule_set)
             .await?;
+        check_fee_pays_burn(network, &tx_artifacts.transaction.kernel)?;
 
         // clone is cheap as fields are Arc<T>
         let transaction = tx_artifacts.transaction.clone();
@@ -562,6 +573,7 @@ impl GlobalStateLock {
         if !transaction.is_valid(network, consensus_rule_set).await {
             return Err(TxCreationArtifactsError::InvalidProof.into());
         }
+        check_fee_pays_burn(network, &transaction.kernel)?;
 
         let utxos_sent_to_self = gsm
             .wallet_state
@@ -612,6 +624,7 @@ impl GlobalStateLock {
         if network != details.network {
             return Err(TxCreationArtifactsError::NetworkMismatch.into());
         }
+        check_fee_pays_burn(network, &link_tx.kernel.kernel)?;
 
         let utxos_sent_to_self = gsm
             .wallet_state
@@ -672,6 +685,35 @@ pub enum RecordTransactionError {
 
     #[error("transaction was refused by own mempool; it lost the replacement contest")]
     RefusedByMempool,
+
+    /// Baryon: the fee does not pay the burn of the transaction's weight,
+    /// which every mempool of a Baryon network asks (docs/design/emission.md,
+    /// 2.4).
+    #[error(
+        "fee {fee} does not pay the burn of the transaction's weight; the least fee is {}",
+        .minimum.map_or_else(|| "beyond any amount".to_string(), |minimum| minimum.to_string())
+    )]
+    FeeBelowBurn {
+        fee: NativeCurrencyAmount,
+        minimum: Option<NativeCurrencyAmount>,
+    },
+}
+
+/// Baryon: refuses, before anything of it is recorded, an own transaction
+/// that every mempool of a Baryon network would refuse: one whose fee does
+/// not pay the burn of its weight (docs/design/emission.md, 2.4). Always passes
+/// on Neptune's networks.
+fn check_fee_pays_burn(
+    network: Network,
+    kernel: &TransactionKernel,
+) -> std::result::Result<(), RecordTransactionError> {
+    if emission::tx_pays_its_burn(network, kernel) {
+        return Ok(());
+    }
+    Err(RecordTransactionError::FeeBelowBurn {
+        fee: kernel.fee,
+        minimum: emission::tx_min_burn_fee(kernel),
+    })
 }
 
 /// abstracts over lock acquisition types for [GlobalStateLock]
@@ -994,7 +1036,12 @@ impl GlobalState {
             archival_state,
         };
         let chain = BlockchainState::Archival(Box::new(chain));
-        let mempool = Mempool::new(cli.max_mempool_size, cli.proving_capability(), chain.tip());
+        let mempool = Mempool::new(
+            cli.max_mempool_size,
+            cli.proving_capability(),
+            chain.tip(),
+            cli.network,
+        );
 
         Ok(Self::new(wallet_state, chain, net, cli, mempool))
     }
@@ -1291,7 +1338,7 @@ impl GlobalState {
             let sender_randomness = block_hash;
             for (guesser_utxo, (_addition_record, aocl_index)) in block
                 .kernel
-                .guesser_fee_utxos()
+                .guesser_fee_utxos(self.cli().network)
                 .expect("Stored block must have guesser UTXOs")
                 .into_iter()
                 .zip_eq(guesser_rewards)
@@ -1732,7 +1779,7 @@ impl GlobalState {
 
         let maybe_existing_fee = self.mining_state.block_proposal.map(|x| {
             x.body()
-                .total_guesser_reward()
+                .total_guesser_reward(self.cli().network)
                 .expect("block in state must be valid")
         });
         if maybe_existing_fee.is_some_and(|current| current >= incoming_guesser_fee)
@@ -1769,7 +1816,7 @@ impl GlobalState {
 
         let maybe_existing_fee = self.mining_state.block_proposal.map(|x| {
             x.body()
-                .total_guesser_reward()
+                .total_guesser_reward(self.cli().network)
                 .expect("block in state must be valid")
         });
         if maybe_existing_fee.is_some_and(|current| current >= incoming_guesser_fee)
@@ -1798,7 +1845,7 @@ impl GlobalState {
             MiningStatus::Guessing(guessing_work_info) => {
                 let new_guesser_reward = new_proposal
                     .body()
-                    .total_guesser_reward()
+                    .total_guesser_reward(self.cli().network)
                     .expect("New proposal must be valid");
                 new_guesser_reward > guessing_work_info.total_guesser_fee
             }
@@ -1819,7 +1866,7 @@ impl GlobalState {
             BlockProposal::OwnComposition((block, _)) => block,
             BlockProposal::ForeignComposition(block)
                 if block
-                    .relative_guesser_reward()
+                    .relative_guesser_reward(self.cli.network)
                     .is_ok_and(|x| x >= self.cli.minimum_guesser_fraction) =>
             {
                 block
@@ -2263,13 +2310,13 @@ impl GlobalState {
                 let aocl_leaf_index = {
                     // Find matching AOCL leaf index that must be in this block
                     let last_aocl_index_in_block = block
-                        .mutator_set_accumulator_after()
+                        .mutator_set_accumulator_after(network)
                         .expect("Block from state must have mutator set after")
                         .aocl
                         .num_leafs()
                         - 1;
                     let num_outputs_in_block: u64 = block
-                        .all_addition_records()
+                        .all_addition_records(network)
                         .expect("Block from state must have addition records")
                         .len()
                         .try_into()
@@ -2779,7 +2826,7 @@ impl GlobalState {
                     .await?
                     .expect("All blocks that are reverted must have a parent, since genesis block can never be reverted.");
                 let previous_mutator_set = revert_block_parent
-                    .mutator_set_accumulator_after()
+                    .mutator_set_accumulator_after(self.cli().network)
                     .expect("block from state must have mutator set after")
                     .clone();
 
@@ -2838,7 +2885,7 @@ impl GlobalState {
                     .await?;
                 let mut block_msa = match &predecessor_block {
                     Some(block) => block
-                        .mutator_set_accumulator_after()
+                        .mutator_set_accumulator_after(self.cli().network)
                         .expect("block from archival state must have mutator set after")
                         .clone(),
                     None => MutatorSetAccumulator::default(),
@@ -2884,7 +2931,10 @@ impl GlobalState {
 
                 assert_eq!(
                     block_msa.hash(),
-                    apply_block.mutator_set_accumulator_after().unwrap().hash()
+                    apply_block
+                        .mutator_set_accumulator_after(self.cli().network)
+                        .unwrap()
+                        .hash()
                 );
             }
 
@@ -3113,7 +3163,7 @@ impl GlobalState {
                     .await
                     .map(|parent| {
                         parent
-                            .mutator_set_accumulator_after()
+                            .mutator_set_accumulator_after(self.cli().network)
                             .expect("block from archival state must have mutator set after")
                     })
             };
@@ -3123,6 +3173,7 @@ impl GlobalState {
         debug!("Updating light state.");
         self.chain.light_state_mut().update(new_tip);
         let tip: &Block = self.chain.tip();
+        randomx_pow::pin_next_block(self.cli().network, tip.header().height);
 
         // Update mempool with UTXOs from this block. This is done by
         // removing all transaction that became invalid/was mined by this
@@ -4013,7 +4064,8 @@ mod tests {
             let mut block: Block = first_block.clone();
             let mut spendable_utxos: Vec<(Utxo, MsMembershipProof, AdditionRecord)> = vec![];
             for _ in 0..branch_length {
-                let mut mutator_set_accumulator = block.mutator_set_accumulator_after().unwrap();
+                let mut mutator_set_accumulator =
+                    block.mutator_set_accumulator_after(network).unwrap();
 
                 // produce removal records
                 let num_removal_records = rng.random_range(0..=spendable_utxos.len());
@@ -4065,7 +4117,7 @@ mod tests {
                     network,
                 );
                 branch.push(next_block.clone());
-                let mut test_msa = block.mutator_set_accumulator_after().unwrap();
+                let mut test_msa = block.mutator_set_accumulator_after(network).unwrap();
                 block = next_block;
 
                 // update membership proofs
@@ -4437,7 +4489,7 @@ mod tests {
         )
         .await;
         alice_gsl = alice.lock_guard_mut().await; //re-acquire lock
-        let block_middle_of_a = invalid_block_with_transaction(&current_block, tx_a);
+        let block_middle_of_a = invalid_block_with_transaction(&current_block, tx_a, network);
         a_blocks.push(block_middle_of_a.clone());
         current_block = block_middle_of_a;
         alice_gsl.set_new_tip(current_block.clone()).await.unwrap();
@@ -4505,7 +4557,7 @@ mod tests {
         )
         .await;
         alice_gsl = alice.lock_guard_mut().await; //re-acquire lock
-        let block_end_of_b = invalid_block_with_transaction(&current_block, tx_b);
+        let block_end_of_b = invalid_block_with_transaction(&current_block, tx_b, network);
         b_blocks.push(block_end_of_b.clone());
         current_block = block_end_of_b;
         alice_gsl.set_new_tip(current_block.clone()).await.unwrap();
@@ -5488,7 +5540,7 @@ mod tests {
                     assert!(global_state
                         .chain
                         .tip()
-                        .mutator_set_accumulator_after()
+                        .mutator_set_accumulator_after(network)
                         .unwrap()
                         .verify(ms_item, &msmp,));
                 }
@@ -5952,8 +6004,11 @@ mod tests {
                 .is_valid(network, consensus_rule_set)
                 .await
         );
-        assert!(coinbase_transaction
-            .is_confirmable_relative_to(&genesis_block.mutator_set_accumulator_after().unwrap(),));
+        assert!(coinbase_transaction.is_confirmable_relative_to(
+            &genesis_block
+                .mutator_set_accumulator_after(network)
+                .unwrap(),
+        ));
 
         // Send two outputs each to Alice and Bob, from genesis receiver
         let sender_randomness: Digest = rng.random();
@@ -6021,8 +6076,11 @@ mod tests {
                 .is_valid(network, consensus_rule_set)
                 .await
         );
-        assert!(tx_to_alice_and_bob
-            .is_confirmable_relative_to(&genesis_block.mutator_set_accumulator_after().unwrap(),));
+        assert!(tx_to_alice_and_bob.is_confirmable_relative_to(
+            &genesis_block
+                .mutator_set_accumulator_after(network)
+                .unwrap(),
+        ));
 
         // Expect change output
         let change_output = (*artifacts_alice_and_bob.details.tx_outputs)
@@ -6206,7 +6264,7 @@ mod tests {
 
         assert!(tx_from_alice.is_valid(network, consensus_rule_set).await);
         assert!(tx_from_alice
-            .is_confirmable_relative_to(&block_1.mutator_set_accumulator_after().unwrap(),));
+            .is_confirmable_relative_to(&block_1.mutator_set_accumulator_after(network).unwrap(),));
 
         // make bob's transaction
         let tx_outputs_from_bob = tx_outputs(
@@ -6244,7 +6302,7 @@ mod tests {
 
         assert!(tx_from_bob.is_valid(network, consensus_rule_set).await);
         assert!(tx_from_bob
-            .is_confirmable_relative_to(&block_1.mutator_set_accumulator_after().unwrap(),));
+            .is_confirmable_relative_to(&block_1.mutator_set_accumulator_after(network).unwrap(),));
 
         let light_state = &premine_receiver
             .global_state_lock
@@ -6270,7 +6328,7 @@ mod tests {
                 .await
         );
         assert!(coinbase_transaction2
-            .is_confirmable_relative_to(&block_1.mutator_set_accumulator_after().unwrap(),));
+            .is_confirmable_relative_to(&block_1.mutator_set_accumulator_after(network).unwrap(),));
 
         let block_transaction2 = BlockTransaction::merge(
             coinbase_transaction2.into(),
@@ -6529,7 +6587,7 @@ mod tests {
                         small_prev_block_digest,
                         small_guesser_fraction
                             .body()
-                            .total_guesser_reward()
+                            .total_guesser_reward(network)
                             .unwrap()
                     )
                     .is_ok(),
@@ -6542,7 +6600,10 @@ mod tests {
                 state
                     .favor_incoming_block_proposal(
                         big_prev_block_digest,
-                        big_guesser_fraction.body().total_guesser_reward().unwrap()
+                        big_guesser_fraction
+                            .body()
+                            .total_guesser_reward(network)
+                            .unwrap()
                     )
                     .is_ok(),
                 "Must favor big guesser fee over low"
@@ -6552,13 +6613,24 @@ mod tests {
                 BlockProposal::foreign_proposal(big_guesser_fraction.clone());
             assert_eq!(
                 BlockProposalRejectError::InsufficientFee {
-                    current: Some(big_guesser_fraction.body().total_guesser_reward().unwrap()),
-                    received: big_guesser_fraction.body().total_guesser_reward().unwrap()
+                    current: Some(
+                        big_guesser_fraction
+                            .body()
+                            .total_guesser_reward(network)
+                            .unwrap()
+                    ),
+                    received: big_guesser_fraction
+                        .body()
+                        .total_guesser_reward(network)
+                        .unwrap()
                 },
                 state
                     .favor_incoming_block_proposal(
                         big_prev_block_digest,
-                        big_guesser_fraction.body().total_guesser_reward().unwrap()
+                        big_guesser_fraction
+                            .body()
+                            .total_guesser_reward(network)
+                            .unwrap()
                     )
                     .unwrap_err(),
                 "Must favor existing over incoming equivalent"
@@ -6614,7 +6686,7 @@ mod tests {
 
             // Peek into wallet
             let tip_msa = expected_tip
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(global_state.cli().network)
                 .unwrap()
                 .clone();
             let mutxos = global_state
@@ -7561,6 +7633,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Baryon (docs/design/emission.md, 2.4): the node records none of its own
+    /// transactions whose fee falls one nau short of the burn of its weight,
+    /// and names the least fee; a fee that pays it, or any fee on an upstream
+    /// network, passes.
+    #[test]
+    fn own_transactions_must_pay_their_burn_on_baryon() {
+        use neptune_consensus::transaction::test_helpers::make_mock_transaction_with_mutator_set_hash;
+
+        let kernel =
+            make_mock_transaction_with_mutator_set_hash(vec![], vec![], Digest::default()).kernel;
+        let floor = emission::tx_min_burn_fee(&kernel).unwrap();
+        let with_fee = |nau: i128| {
+            TransactionKernelModifier::default()
+                .fee(NativeCurrencyAmount::from_nau(nau))
+                .modify(kernel.clone())
+        };
+        let short = with_fee(floor.to_nau() - 1);
+        let paid = with_fee(floor.to_nau());
+
+        for network in [Network::Baryon, Network::BaryonTestnetMock] {
+            assert!(matches!(
+                check_fee_pays_burn(network, &short),
+                Err(RecordTransactionError::FeeBelowBurn { minimum: Some(minimum), .. })
+                    if minimum == floor
+            ));
+            assert!(check_fee_pays_burn(network, &paid).is_ok());
+        }
+        assert!(check_fee_pays_burn(Network::Main, &short).is_ok());
     }
 }
 

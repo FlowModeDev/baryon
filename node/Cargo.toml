@@ -1,7 +1,11 @@
+# Modified by the Baryon project, 2026: the workspace member
+# baryon-randomx.
+
 [workspace]
 resolver="2"
 
 members = [
+    "baryon-randomx",
     "neptune-archival-mmr",
     "neptune-archival-mutator-set",
     "neptune-archive",

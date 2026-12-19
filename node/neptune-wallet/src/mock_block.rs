@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the mutator set after a
+// block takes the network (docs/design/emission.md, 2.3).
+
 //! Test-only builders for fake blocks.
 //!
 //! These produce blocks that are structurally valid enough for tests that
@@ -151,7 +154,7 @@ pub fn block_with_num_puts(
     let mut rng = rand::rng();
     let active_window_start = u128::from(
         predecessor
-            .mutator_set_accumulator_after()
+            .mutator_set_accumulator_after(network)
             .unwrap()
             .get_batch_index(),
     ) * u128::from(CHUNK_SIZE);

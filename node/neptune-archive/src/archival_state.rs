@@ -1,3 +1,8 @@
+// Modified by the Baryon project, 2026: supply figures count
+// upstream's premine and claims pool only on upstream's networks; the mutator
+// set after a block and its addition records take the network, whose burn may
+// change them (docs/design/emission.md, 2.3).
+
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -13,8 +18,6 @@ use itertools::Itertools;
 use memmap2::MmapOptions;
 use neptune_archival_mutator_set::rusty_archival_mutator_set::RustyArchivalMutatorSet;
 use neptune_consensus::block::Block;
-use neptune_consensus::block::INITIAL_BLOCK_SUBSIDY;
-use neptune_consensus::block::PREMINE_MAX_SIZE;
 use neptune_consensus::block::block_header::BlockHeader;
 use neptune_consensus::block::block_header::BlockHeaderWithBlockHashWitness;
 use neptune_consensus::block::block_header::HeaderToBlockHashWitness;
@@ -42,7 +45,6 @@ use neptune_mutator_set::removal_record::RemovalRecord;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
 use neptune_primitives::block_height::BLOCKS_PER_GENERATION;
 use neptune_primitives::block_height::BlockHeight;
-use neptune_primitives::block_height::NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::network::Network;
 use num_traits::CheckedSub;
@@ -467,9 +469,10 @@ impl ArchivalState {
     async fn populate_archival_mutator_set_with_genesis_block(
         archival_mutator_set: &mut RustyArchivalMutatorSet,
         genesis_block: &Block,
+        network: Network,
     ) {
         let addition_records = genesis_block
-            .all_addition_records()
+            .all_addition_records(network)
             .expect("genesis block must have addition records");
         for addition_record in &addition_records {
             archival_mutator_set.ams_mut().add(addition_record).await;
@@ -499,6 +502,7 @@ impl ArchivalState {
             Self::populate_archival_mutator_set_with_genesis_block(
                 &mut archival_mutator_set,
                 &genesis_block,
+                network,
             )
             .await;
         }
@@ -542,7 +546,7 @@ impl ArchivalState {
                 .expect("Must be able to initialize utxo index database");
 
             if utxo_index.is_empty().await {
-                utxo_index.index_block(&genesis_block).await;
+                utxo_index.index_block(&genesis_block, network).await;
             }
             debug!("UTXO index populated");
             Some(utxo_index)
@@ -697,7 +701,7 @@ impl ArchivalState {
         let mut block_index_entries: Vec<(BlockIndexKey, BlockIndexValue)> = vec![];
         let block_record_key: BlockIndexKey = BlockIndexKey::Block(new_block.hash());
         let num_additions: u64 = new_block
-            .all_addition_records()
+            .all_addition_records(self.network)
             .map_err(|err| anyhow::anyhow!("invalid block: {err}"))?
             .len()
             .try_into()
@@ -710,7 +714,7 @@ impl ArchivalState {
                 block_length: serialized_block_size as usize,
             },
             min_aocl_index: new_block
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(self.network)
                 .expect("MS update for new block must exist")
                 .aocl
                 .num_leafs()
@@ -957,7 +961,7 @@ impl ArchivalState {
                 self.utxo_index
                     .as_mut()
                     .unwrap()
-                    .index_block(new_block)
+                    .index_block(new_block, self.network)
                     .await;
             } else {
                 let missing = self
@@ -968,7 +972,7 @@ impl ArchivalState {
                 self.utxo_index
                     .as_mut()
                     .unwrap()
-                    .index_block(&missing)
+                    .index_block(&missing, self.network)
                     .await;
             }
         }
@@ -1905,8 +1909,9 @@ impl ArchivalState {
                     panic!("could not read block from database: {e}");
                 });
             let transaction_addition_records = block.body().transaction_kernel.outputs.clone();
-            let guesser_addition_records =
-                block.guesser_fee_addition_records().unwrap_or_else(|e| {
+            let guesser_addition_records = block
+                .guesser_fee_addition_records(self.network)
+                .unwrap_or_else(|e| {
                     panic!("stored block is invalid: {e}");
                 });
             Some(
@@ -2013,7 +2018,7 @@ impl ArchivalState {
         let mut haystack = self.get_tip().await;
         loop {
             let haystack_msa = haystack
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(self.network)
                 .expect("Block from state must have mutator set after");
             if haystack_msa.hash() == mutator_set_hash {
                 return Some(haystack_msa);
@@ -2139,6 +2144,7 @@ impl ArchivalState {
             Self::populate_archival_mutator_set_with_genesis_block(
                 &mut self.archival_mutator_set,
                 new_block,
+                self.network,
             )
             .await;
 
@@ -2186,7 +2192,7 @@ impl ArchivalState {
 
             // Roll back all addition records contained in block
             let additions = rollback_block
-                .all_addition_records()
+                .all_addition_records(self.network)
                 .expect("Block from state must have addition records");
             for addition_record in additions.iter().rev() {
                 assert!(
@@ -2246,7 +2252,7 @@ impl ArchivalState {
 
             // Add items, thus adding the output UTXOs to the mutator set
             let additions = apply_forward_block
-                .all_addition_records()
+                .all_addition_records(self.network)
                 .expect("Block from state must have addition records");
             for addition_record in &additions {
                 self.archival_mutator_set
@@ -2259,7 +2265,10 @@ impl ArchivalState {
         // Sanity check that archival mutator set has been updated consistently with the new block
         debug!("sanity check: was AMS updated consistently with new block?");
         assert_eq!(
-            new_block.mutator_set_accumulator_after().unwrap().hash(),
+            new_block
+                .mutator_set_accumulator_after(self.network)
+                .unwrap()
+                .hash(),
             self.archival_mutator_set.ams().hash().await,
             "Calculated archival mutator set commitment must match that from newly added block. Block Digest: {:?}",
             new_block.hash()
@@ -2297,9 +2306,8 @@ impl ArchivalState {
     ///  3. We assume all known burns are accounted for, whereas there might be
     ///     more.
     pub async fn circulating_supply(&self) -> NativeCurrencyAmount {
-        let premine = PREMINE_MAX_SIZE;
-        let claims_pool = INITIAL_BLOCK_SUBSIDY
-            .scalar_mul(u32::try_from(NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT).unwrap());
+        // Zero on the Baryon networks, which have neither.
+        let premine_and_claims_pool = Block::premine_and_claims_pool_for(self.network);
 
         let block_height = self.get_tip().await.header().height;
         let mined_liquid = Block::mined_immediately_liquid_supply(block_height);
@@ -2307,13 +2315,12 @@ impl ArchivalState {
 
         let burned = self.burned_supply().await;
 
-        debug!("premine: {premine}");
-        debug!("claims pool: {claims_pool}");
+        debug!("premine and claims pool: {premine_and_claims_pool}");
         debug!("mined liquid: {mined_liquid}");
         debug!("mined released: {mined_released}");
         debug!("burned: {burned}");
 
-        (premine + claims_pool + mined_liquid + mined_released)
+        (premine_and_claims_pool + mined_liquid + mined_released)
             .checked_sub(&burned)
             .unwrap_or(NativeCurrencyAmount::zero())
     }
@@ -2328,21 +2335,19 @@ impl ArchivalState {
     ///
     /// Also, the amounts of known burn events are taken into account.
     pub async fn max_supply(&self) -> NativeCurrencyAmount {
-        let premine = PREMINE_MAX_SIZE;
-        let claims_pool = INITIAL_BLOCK_SUBSIDY
-            .scalar_mul(u32::try_from(NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT).unwrap());
+        // Zero on the Baryon networks, which have neither.
+        let premine_and_claims_pool = Block::premine_and_claims_pool_for(self.network);
 
         let block_height = BlockHeight::from(BLOCKS_PER_GENERATION * 130);
         let mined = Block::mined_supply(block_height);
 
         let burned = self.burned_supply().await;
 
-        debug!("premine: {premine}");
-        debug!("claims pool: {claims_pool}");
+        debug!("premine and claims pool: {premine_and_claims_pool}");
         debug!("mined: {mined}");
         debug!("burned: {burned}");
 
-        (premine + claims_pool + mined)
+        (premine_and_claims_pool + mined)
             .checked_sub(&burned)
             .unwrap_or(NativeCurrencyAmount::zero())
     }
@@ -2613,7 +2618,9 @@ impl ArchivalState {
             return false;
         }
 
-        let expected_msa = expected_tip.mutator_set_accumulator_after().unwrap();
+        let expected_msa = expected_tip
+            .mutator_set_accumulator_after(self.network)
+            .unwrap();
         let msa_from_archive = self.archival_mutator_set.ams().accumulator().await;
         if expected_msa != msa_from_archive {
             error!("Archival mutator set must match that in expected tip");
@@ -2902,7 +2909,7 @@ mod tests {
         assert_eq!(total_len, received);
 
         // What was served is adopted.
-        let expected = genesis.mutator_set_accumulator_after().unwrap();
+        let expected = genesis.mutator_set_accumulator_after(network).unwrap();
         assert!(
             archival_state
                 .import_mutator_set(genesis.hash(), expected.clone())
@@ -3800,7 +3807,7 @@ mod tests {
         let mut archival_state = make_test_archival_state(network, false).await;
         let mut current_block = Block::genesis(network);
         let genesis_msa = current_block
-            .mutator_set_accumulator_after()
+            .mutator_set_accumulator_after(network)
             .unwrap()
             .clone();
         let compose_beneficiary = wallet.nth_generation_spending_key_for_tests(0);
@@ -3817,7 +3824,9 @@ mod tests {
             current_block = next_block;
         }
 
-        let current_msa = current_block.mutator_set_accumulator_after().unwrap();
+        let current_msa = current_block
+            .mutator_set_accumulator_after(network)
+            .unwrap();
         for search_depth in 0..10 {
             println!("{search_depth}");
             if search_depth < 5 {
@@ -3852,7 +3861,7 @@ mod tests {
         let mut archival_state = make_test_archival_state(network, false).await;
 
         let genesis = Block::genesis(network);
-        let mut msas = vec![genesis.mutator_set_accumulator_after().unwrap()];
+        let mut msas = vec![genesis.mutator_set_accumulator_after(network).unwrap()];
         let mut current_block = genesis;
 
         // The first block only adds, but enough to slide the mutator-set
@@ -3860,7 +3869,7 @@ mod tests {
         for (num_inputs, num_outputs) in [(0, 32), (5, 33), (7, 58), (3, 0), (5, 104)] {
             let next_block = block_with_num_puts(network, &current_block, num_inputs, num_outputs);
             archival_state.set_new_tip(&next_block).await.unwrap();
-            msas.push(next_block.mutator_set_accumulator_after().unwrap());
+            msas.push(next_block.mutator_set_accumulator_after(network).unwrap());
             current_block = next_block;
         }
 
@@ -3897,7 +3906,7 @@ mod tests {
             // expected values.
             for block in &blocks {
                 let min_aocl_index_next = block
-                    .mutator_set_accumulator_after()
+                    .mutator_set_accumulator_after(network)
                     .unwrap()
                     .aocl
                     .num_leafs();
@@ -3947,7 +3956,9 @@ mod tests {
         let wallet = WalletEntropy::new_random();
         let mut archival_state = make_test_archival_state(network, false).await;
         let genesis_block = Block::genesis(network);
-        let genesis_msa = &genesis_block.mutator_set_accumulator_after().unwrap();
+        let genesis_msa = &genesis_block
+            .mutator_set_accumulator_after(network)
+            .unwrap();
         let compose_beneficiary = wallet.nth_generation_spending_key_for_tests(0);
 
         let block_1a = make_mock_block(
@@ -3966,8 +3977,8 @@ mod tests {
             network,
         )
         .0;
-        let block_1a_msa = &block_1a.mutator_set_accumulator_after().unwrap();
-        let block_1b_msa = &block_1b.mutator_set_accumulator_after().unwrap();
+        let block_1a_msa = &block_1a.mutator_set_accumulator_after(network).unwrap();
+        let block_1b_msa = &block_1b.mutator_set_accumulator_after(network).unwrap();
 
         // 1a is tip
         let search_depth = 1;
@@ -4001,7 +4012,9 @@ mod tests {
         let wallet = WalletEntropy::new_random();
         let mut archival_state = make_test_archival_state(network, false).await;
         let genesis_block = Block::genesis(network);
-        let genesis_msa = &genesis_block.mutator_set_accumulator_after().unwrap();
+        let genesis_msa = &genesis_block
+            .mutator_set_accumulator_after(network)
+            .unwrap();
         let cb_beneficiary = wallet.nth_generation_spending_key_for_tests(0);
 
         let block_1a =
@@ -4010,10 +4023,10 @@ mod tests {
         let block_1b =
             make_mock_block(&genesis_block, None, cb_beneficiary, rng.random(), network).0;
         let block_2b = make_mock_block(&block_1b, None, cb_beneficiary, rng.random(), network).0;
-        let block_1a_msa = &block_1a.mutator_set_accumulator_after().unwrap();
-        let block_2a_msa = &block_2a.mutator_set_accumulator_after().unwrap();
-        let block_1b_msa = &block_1b.mutator_set_accumulator_after().unwrap();
-        let block_2b_msa = &block_2b.mutator_set_accumulator_after().unwrap();
+        let block_1a_msa = &block_1a.mutator_set_accumulator_after(network).unwrap();
+        let block_2a_msa = &block_2a.mutator_set_accumulator_after(network).unwrap();
+        let block_1b_msa = &block_1b.mutator_set_accumulator_after(network).unwrap();
+        let block_2b_msa = &block_2b.mutator_set_accumulator_after(network).unwrap();
 
         // 1a is tip
         let search_depth = 10;
@@ -4970,7 +4983,7 @@ mod tests {
         let block1 = block_with_num_puts(network, &genesis, 4, 4);
         archive.set_new_tip(&block1).await.unwrap();
 
-        let outputs = block1.all_addition_records().unwrap();
+        let outputs = block1.all_addition_records(network).unwrap();
         let inputs = block1.all_absolute_index_sets();
 
         assert_in_block1(&archive, vec![], vec![outputs[0]]).await;
@@ -5086,7 +5099,7 @@ mod tests {
 
             let blocks = [block1, block2, block3];
             for block in &blocks {
-                utxo_index.index_block(block).await;
+                utxo_index.index_block(block, network).await;
             }
 
             // All announcements in all blocks must return block's height.
@@ -5156,7 +5169,7 @@ mod tests {
             let genesis = Block::genesis(network);
             let block1 = invalid_empty_block_with_announcements(&genesis, network, announcements);
 
-            utxo_index.index_block(&block1).await;
+            utxo_index.index_block(&block1, network).await;
 
             assert_eq!(
                 2,
@@ -5194,8 +5207,8 @@ mod tests {
             let block2 = block_with_num_puts(network, &block1, 4, 55);
 
             let mut utxo_index = test_utxo_index(network).await;
-            utxo_index.index_block(&block1).await;
-            utxo_index.index_block(&block2).await;
+            utxo_index.index_block(&block1, network).await;
+            utxo_index.index_block(&block2, network).await;
 
             let block1_res = utxo_index.index_set_digests(block1.hash()).await.unwrap();
             assert_eq!(12, block1_res.len(), "index set list must have 12 entries");
@@ -5214,12 +5227,12 @@ mod tests {
 
             let mut utxo_index = test_utxo_index(network).await;
             for block in &blocks {
-                utxo_index.index_block(block).await;
+                utxo_index.index_block(block, network).await;
             }
 
             for block in blocks {
                 let expected: HashSet<_> = [block.header().height].into_iter().collect();
-                for ar in block.all_addition_records().unwrap() {
+                for ar in block.all_addition_records(network).unwrap() {
                     assert_eq!(expected, utxo_index.blocks_by_addition_record(ar).await);
                 }
             }
@@ -5271,7 +5284,7 @@ mod tests {
 
             let mut utxo_index = test_utxo_index(network).await;
             for block in &blocks {
-                utxo_index.index_block(block).await;
+                utxo_index.index_block(block, network).await;
             }
 
             // Block 1 and 2 contain this addition record, block 3 does not
@@ -5309,7 +5322,7 @@ mod tests {
             }
 
             for block in &blocks {
-                utxo_index.index_block(block).await;
+                utxo_index.index_block(block, network).await;
             }
 
             for block in &blocks {
@@ -5336,8 +5349,8 @@ mod tests {
             let block2 =
                 invalid_empty_block_with_announcements(&block1, network, announcements.clone());
 
-            utxo_index.index_block(&block1).await;
-            utxo_index.index_block(&block2).await;
+            utxo_index.index_block(&block1, network).await;
+            utxo_index.index_block(&block2, network).await;
 
             let expected_announcement_flags = utxo_index.announcement_flags(block2.hash()).await;
             let expected_index_set_digests = utxo_index.index_set_digests(block1.hash()).await;
@@ -5358,8 +5371,8 @@ mod tests {
                     .insert(*ar, utxo_index.blocks_by_addition_record(*ar).await);
             }
 
-            utxo_index.index_block(&block1).await;
-            utxo_index.index_block(&block2).await;
+            utxo_index.index_block(&block1, network).await;
+            utxo_index.index_block(&block2, network).await;
 
             assert_eq!(
                 expected_index_set_digests,
@@ -5560,7 +5573,10 @@ mod tests {
                 archival_state.archival_mutator_set.get_sync_label()
             );
             assert_eq!(
-                block1.mutator_set_accumulator_after().unwrap().hash(),
+                block1
+                    .mutator_set_accumulator_after(network)
+                    .unwrap()
+                    .hash(),
                 archival_state.archival_mutator_set.ams().hash().await
             );
         }

@@ -1,3 +1,7 @@
+// Modified by the Baryon project, 2026: the mutator set after a
+// block takes the network, whose burn may reduce the guesser's reward
+// (docs/design/emission.md, 2.3).
+
 use neptune_consensus::block::block_transaction::BlockOrRegularTransaction;
 use neptune_consensus::block::block_transaction::BlockTransaction;
 use neptune_consensus::block::validity::block_primitive_witness::BlockPrimitiveWitness;
@@ -113,7 +117,9 @@ impl MockBlockGenerator {
             // create the nop-tx and merge into the coinbase transaction to set the
             // merge bit to allow the tx to be included in a block.
             let nop_details = TransactionDetails::nop(
-                predecessor_block.mutator_set_accumulator_after().unwrap(),
+                predecessor_block
+                    .mutator_set_accumulator_after(network)
+                    .unwrap(),
                 timestamp,
                 network,
             );

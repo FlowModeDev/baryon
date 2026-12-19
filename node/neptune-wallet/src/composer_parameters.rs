@@ -1,3 +1,8 @@
+// Modified by the Baryon project, 2026: the block subsidy and the
+// mutator set after a block take the network (docs/design/emission.md, 1.4 and
+// 2.3).
+
+use neptune_consensus::block::emission;
 use neptune_consensus::block::Block;
 use neptune_consensus::block::MINING_REWARD_TIME_LOCK_PERIOD;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
@@ -191,11 +196,22 @@ pub fn prepare_coinbase_transaction_stateless(
     timestamp: Timestamp,
     network: Network,
 ) -> (TxOutputList, TransactionDetails) {
-    let mutator_set_accumulator = latest_block.mutator_set_accumulator_after().unwrap();
+    let mutator_set_accumulator = latest_block.mutator_set_accumulator_after(network).unwrap();
     let next_block_height: BlockHeight = latest_block.header().height.next();
     info!("Creating coinbase for block of height {next_block_height}.");
 
-    let coinbase_amount = Block::block_subsidy(next_block_height);
+    // Baryon: the subsidy plus the release of the parent's emission pool
+    // (docs/design/emission.md, 5.2).
+    let coinbase_amount = if network.is_baryon_family() {
+        let parent_pool = latest_block
+            .header()
+            .pow
+            .emission_pool()
+            .expect("the tip's emission pool must decode");
+        emission::max_coinbase(network, next_block_height, parent_pool)
+    } else {
+        Block::block_subsidy(network, next_block_height)
+    };
     let composer_outputs = composer_parameters.tx_outputs(coinbase_amount, timestamp);
     let total_composer_fee = composer_outputs.total_native_coins();
 

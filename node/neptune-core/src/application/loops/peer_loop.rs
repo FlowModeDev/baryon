@@ -1,3 +1,17 @@
+// Modified by the Baryon project, 2026: on networks whose proof of
+// work is RandomX, a block that cannot become the tip is neither requested nor
+// checked, a block sent unasked must lie within the sync-mode threshold of the
+// tip, a fork-reconciliation block must be the parent its successor names
+// before any work is checked, an unrequested block batch is refused, a sync
+// challenge response gets its cheap checks first and its work checked after
+// every proof, one response at a time, and a synced block bound to the sync
+// anchor by its authentication path has its work checked only in order, so that
+// a peer cannot make the node build one RandomX cache after another
+// (docs/design/randomx.md, section 8 and D12). On the Baryon networks a
+// transaction or a link whose fee does not pay its burn is not relayed, and a
+// block proposal's notification carries the guesser's reward, the fee minus the
+// burn (docs/design/emission.md, 2.3 and 2.4).
+
 pub(crate) mod channel;
 
 use std::cmp;
@@ -20,6 +34,7 @@ use neptune_archive::archival_state::ArchivalState;
 use neptune_consensus::block::block_header::BlockHeader;
 use neptune_consensus::block::block_header::BlockHeaderWithBlockHashWitness;
 use neptune_consensus::block::block_header::HeaderToBlockHashWitness;
+use neptune_consensus::block::emission;
 use neptune_consensus::block::Block;
 use neptune_consensus::chaintx::link_tx::LinkTx;
 use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
@@ -63,6 +78,7 @@ use neptune_p2p::peer::SyncChallengeResponse;
 use neptune_p2p::peer::TransferConnectionStatus;
 use neptune_p2p::peer::ValidatedBlockRequestByHeight;
 use neptune_primitives::block_height::BlockHeight;
+use neptune_primitives::difficulty_control::ProofOfWork;
 use neptune_primitives::mast_hash::MastHash;
 use neptune_primitives::timestamp::Timestamp;
 use rand::rngs::StdRng;
@@ -131,6 +147,33 @@ pub(crate) const MAX_ANNOUNCEMENT_MESSAGE_SIZE: usize = 4096;
 
 const KEEP_CONNECTION_ALIVE: bool = false;
 const DISCONNECT_CONNECTION: bool = true;
+
+/// Baryon: held while a sync challenge response is checked on a network whose
+/// proof of work is RandomX, so that responses are checked one at a time
+/// across all peers.
+static RANDOMX_SYNC_RESPONSE_CHECK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Baryon: whether a block of this height and cumulative work could become the
+/// tip, by the condition of [`Block::fork_choice_rule`]. On networks whose
+/// proof of work is RandomX, a block that could not is neither requested nor
+/// checked when it comes unasked, since checking its work could cost a cache
+/// build for an epoch the peer chose.
+fn could_become_tip(tip: &BlockHeader, height: BlockHeight, cumulative_work: ProofOfWork) -> bool {
+    Block::incoming_wins_fork_choice(
+        (tip.height, tip.cumulative_proof_of_work),
+        (height, cumulative_work),
+    )
+}
+
+/// Baryon: whether a block sent unasked lies close enough to the tip for fork
+/// reconciliation, which follows at most `sync_mode_threshold` blocks, to be
+/// able to reach a stored block; and so to bound the epochs whose RandomX
+/// caches a peer can make the node build to those around the tip.
+fn within_reconciliation_reach(tip: &BlockHeader, height: BlockHeight, threshold: usize) -> bool {
+    let distance = height - tip.height;
+    let threshold = i128::try_from(threshold).unwrap_or(i128::MAX);
+    -threshold < distance && distance <= threshold
+}
 
 pub type PeerStandingNumber = i32;
 
@@ -504,9 +547,17 @@ impl PeerLoopHandler {
             return Ok(());
         }
 
+        // Baryon: a block that its authentication path binds to the sync
+        // anchor has its RandomX work checked by the sync loop, in order and
+        // against its parent. Checking it on receipt too would build caches
+        // for epochs in the order the blocks arrive, which is random
+        // (docs/design/randomx.md, D12).
+        let work_is_checked_in_order = network.uses_randomx() && auth_path.is_some();
+
         // A block extending the champion has a known parent, so its header
         // and proof-of-work can be checked.
         if extends_champion
+            && !work_is_checked_in_order
             && BlockHeaderWithBlockHashWitness::new(*block.header(), block.as_ref().into())
                 .validate_against_parent(&champion_header, network)
                 .is_err()
@@ -529,8 +580,9 @@ impl PeerLoopHandler {
         //
         // No locks may be held here, since proof validation takes
         // milliseconds. If this block extends champion, the pow is checked
-        // twice. And that is fine.
-        let is_valid = block.has_own_proof_of_work(network)
+        // twice. And that is fine. (Baryon: on RandomX networks a block bound
+        // by its authentication path is not hashed here at all; see above.)
+        let is_valid = (work_is_checked_in_order || block.has_own_proof_of_work(network))
             && block.solo_validate(self.now(), network).await.is_ok();
         if !is_valid {
             self.punish(NegativePeerSanction::InvalidBlock((height, digest)))
@@ -981,6 +1033,39 @@ impl PeerLoopHandler {
                     });
                 return Ok(None);
             }
+
+            // Baryon: a block sent unasked that cannot become the tip, or that
+            // lies beyond the reach of fork reconciliation, is dropped before
+            // any check (see `could_become_tip`). If this node asked for it,
+            // the request is answered all the same.
+            let network = self.global_state_lock.cli().network;
+            if network.uses_randomx() {
+                let tip_header = *self
+                    .global_state_lock
+                    .lock_guard()
+                    .await
+                    .chain
+                    .tip()
+                    .header();
+                let header = received_block.header();
+                let threshold = self.global_state_lock.cli().sync_mode_threshold;
+                if !could_become_tip(&tip_header, header.height, header.cumulative_proof_of_work)
+                    || !within_reconciliation_reach(&tip_header, header.height, threshold)
+                {
+                    debug!(
+                        "Received block of height {} cannot become the tip by fork \
+                         reconciliation; not checked.",
+                        header.height
+                    );
+                    self.global_state_lock
+                        .pending_requests()
+                        .resolve(&AnnouncedObject::Block {
+                            hash: received_block.hash(),
+                            height: header.height,
+                        });
+                    return Ok(None);
+                }
+            }
         }
 
         // Does the received block match the fork reconciliation list?
@@ -988,6 +1073,26 @@ impl PeerLoopHandler {
             peer_state.fork_reconciliation_blocks.last()
         {
             let network = self.global_state_lock.cli().network;
+
+            // Baryon: where checking work costs a RandomX cache for the
+            // epoch of a height the peer chose, the received block must first
+            // be the parent its successor names, which is cheap to check.
+            let named_parent = successor.header().prev_block_digest;
+            if network.uses_randomx() && named_parent != received_block.hash() {
+                warn!(
+                    "Fork reconciliation failed after receiving {} blocks: received block is not \
+                     the parent its successor names",
+                    peer_state.fork_reconciliation_blocks.len() + 1
+                );
+                self.punish(NegativePeerSanction::ForkResolutionError((
+                    received_block.header().height,
+                    peer_state.fork_reconciliation_blocks.len() as u16,
+                    received_block.hash(),
+                )))
+                .await?;
+                peer_state.fork_reconciliation_blocks.clear();
+                return Ok(None);
+            }
 
             // PoW first, since it's expensive to fabricate.
             if !successor.has_proof_of_work(network, received_block.header()) {
@@ -1230,7 +1335,49 @@ impl PeerLoopHandler {
         // Does response verify?
         let claimed_tip_height = challenge_response.tip.header.height;
         let now = self.now();
-        if !challenge_response.is_valid(now, network).await {
+
+        // Baryon: where the proof of work is RandomX, checking the work of a
+        // response computes up to 22 hashes (the tip, its parent, ten sampled
+        // children and their parents), each of which may need a cache for
+        // its own epoch (about a second each). So, unless the node already
+        // syncs (where upstream skips them), the cheap checks below come
+        // first; then every proof; then the work, one response at a time
+        // across all peers.
+        let is_valid = if network.uses_randomx() {
+            if sync_anchor.is_none() {
+                if now - issued_challenge.issued_at > SYNC_RESPONSE_TIMEOUT {
+                    warn!(
+                        "Response from {} to sync challenge came after the timeout period of {} \
+                         ms.",
+                        self.peer_id,
+                        SYNC_RESPONSE_TIMEOUT.to_millis()
+                    );
+                    self.punish(NegativePeerSanction::TimedOutSyncChallengeResponse)
+                        .await?;
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
+                let own_tip_height = self
+                    .global_state_lock
+                    .lock_guard()
+                    .await
+                    .chain
+                    .tip()
+                    .header()
+                    .height;
+                if !challenge_response.check_pow(network, own_tip_height) {
+                    self.punish(NegativePeerSanction::FishyPowEvolutionChallengeResponse)
+                        .await?;
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
+            }
+            challenge_response.is_valid_except_work(now, network).await && {
+                let _one_response_at_a_time = RANDOMX_SYNC_RESPONSE_CHECK.lock().await;
+                challenge_response.shows_work(network)
+            }
+        } else {
+            challenge_response.is_valid(now, network).await
+        };
+        if !is_valid {
             self.punish(NegativePeerSanction::InvalidSyncChallengeResponse)
                 .await?;
             return Ok(KEEP_CONNECTION_ALIVE);
@@ -1601,10 +1748,21 @@ impl PeerLoopHandler {
                         // without witness.
                         let network = self.global_state_lock.cli().network;
                         let parent_digest = with_witness.header().prev_block_digest;
-                        let parent = {
+                        let (parent, can_become_tip) = {
                             let state = self.global_state_lock.lock_guard().await;
                             let tip = state.chain.tip();
-                            if tip.hash() == parent_digest {
+
+                            // Baryon: a block that cannot become the tip is not
+                            // checked (see `could_become_tip`).
+                            let can_become_tip = !network.uses_randomx()
+                                || could_become_tip(
+                                    tip.header(),
+                                    with_witness.header().height,
+                                    with_witness.header().cumulative_proof_of_work,
+                                );
+                            let parent = if !can_become_tip {
+                                None
+                            } else if tip.hash() == parent_digest {
                                 Some(*tip.header())
                             } else if state.chain.is_archival_node() {
                                 state
@@ -1614,7 +1772,8 @@ impl PeerLoopHandler {
                                     .await
                             } else {
                                 None
-                            }
+                            };
+                            (parent, can_become_tip)
                         };
                         let verified = match parent {
                             Some(parent) => {
@@ -1633,6 +1792,10 @@ impl PeerLoopHandler {
                                     return Ok(KEEP_CONNECTION_ALIVE);
                                 }
                                 true
+                            }
+                            None if !can_become_tip => {
+                                debug!("Block notification cannot become the tip; not checked");
+                                false
                             }
                             None => {
                                 debug!(
@@ -1729,6 +1892,16 @@ impl PeerLoopHandler {
                 peer_state_info.highest_shared_block_height = block_notification.height;
                 let block_is_new = tip_header.cumulative_proof_of_work
                     < block_notification.cumulative_proof_of_work;
+
+                // Baryon: a block that cannot become the tip would be dropped
+                // unchecked on arrival, so it is not requested.
+                let block_is_new = block_is_new
+                    && (!self.global_state_lock.cli().network.uses_randomx()
+                        || could_become_tip(
+                            &tip_header,
+                            block_notification.height,
+                            block_notification.cumulative_proof_of_work,
+                        ));
 
                 debug!("block_is_new: {}", block_is_new);
 
@@ -2144,6 +2317,16 @@ impl PeerLoopHandler {
             PeerMessage::BlockResponseBatch(authenticated_blocks) => {
                 log_slow_scope!(fn_name!() + "::PeerMessage::BlockResponseBatch");
 
+                // Baryon: this node never asks for a batch of blocks, and
+                // checking one would hash blocks of epochs that the sender
+                // chose.
+                if self.global_state_lock.cli().network.uses_randomx() {
+                    warn!("Received a block batch that this node did not ask for");
+                    self.punish(NegativePeerSanction::BatchBlocksUnknownRequest)
+                        .await?;
+                    return Ok(KEEP_CONNECTION_ALIVE);
+                }
+
                 debug!(
                     "handling block response batch with {} blocks",
                     authenticated_blocks.len()
@@ -2455,11 +2638,14 @@ impl PeerLoopHandler {
                     transaction.kernel.mutator_set_hash
                 );
 
+                // Baryon: and its fee pays the burn of its weight.
+                let network = self.global_state_lock.cli().network;
                 if !self.global_state_lock.cli().relay_transaction(
                     num_inputs,
                     transaction.kernel.fee,
                     transaction.proof.proof_quality(),
-                ) {
+                ) || !emission::tx_pays_its_burn(network, &transaction.kernel)
+                {
                     warn!("Received transaction not meeting relay criteria");
                     self.punish(NegativePeerSanction::UnrelayableTransaction)
                         .await?;
@@ -2673,10 +2859,13 @@ impl PeerLoopHandler {
                 };
 
                 let num_inputs: u64 = transfer_link_tx.kernel.kernel.inputs.len() as u64;
+                // Baryon: and its fee pays the burn of its weight.
+                let network = self.global_state_lock.cli().network;
                 if !self
                     .global_state_lock
                     .cli()
                     .relay_link_transaction(num_inputs, transfer_link_tx.kernel.kernel.fee)
+                    || !emission::tx_pays_its_burn(network, &transfer_link_tx.kernel.kernel)
                 {
                     warn!("Received link transaction not meeting relay criteria");
                     self.punish(NegativePeerSanction::UnrelayableTransaction)
@@ -2914,13 +3103,17 @@ impl PeerLoopHandler {
 
                 log_slow_scope!(fn_name!() + "::PeerMessage::BlockProposalNotificationRequest");
 
+                // Baryon: the guesser's reward, the fee minus the burn
+                // (docs/design/emission.md, 2.3).
+                let network = self.global_state_lock.cli().network;
                 let notification = self
                     .global_state_lock
                     .lock_guard()
                     .await
                     .mining_state
                     .block_proposal
-                    .map(|proposal| BlockProposalNotification::from(proposal));
+                    .map(|proposal| BlockProposalNotification::of_proposal(proposal, network))
+                    .flatten();
                 if let Some(notification) = notification {
                     peer.send(PeerMessage::BlockProposalNotification(notification))
                         .await?;
@@ -2983,7 +3176,10 @@ impl PeerLoopHandler {
                     return Ok(KEEP_CONNECTION_ALIVE);
                 }
 
-                let Ok(guesser_reward) = new_proposal.body().total_guesser_reward() else {
+                let Ok(guesser_reward) = new_proposal
+                    .body()
+                    .total_guesser_reward(self.global_state_lock.cli().network)
+                else {
                     self.punish(NegativePeerSanction::InvalidBlockProposal)
                         .await?;
                     return Ok(KEEP_CONNECTION_ALIVE);
@@ -4253,8 +4449,8 @@ mod tests {
             assert!(!invalid_pow.has_proof_of_work(network, predecessor.header()));
 
             let mut block_with_valid_gamma_pow = block.clone();
-            let pow =
-                ProofOfWorkPuzzle::new(block, difficulty).solve(ConsensusRuleSet::HardforkGamma);
+            let pow = ProofOfWorkPuzzle::new(block, difficulty, network)
+                .solve(ConsensusRuleSet::HardforkGamma);
             block_with_valid_gamma_pow.set_header_pow(pow);
 
             (invalid_pow, block_with_valid_gamma_pow)
@@ -6747,7 +6943,9 @@ mod tests {
             let tip_response =
                 PeerMessage::TipWithParentAccumulator(Box::new(BlockWithParentAccumulator {
                     block: block2.clone().try_into().unwrap(),
-                    parent_accumulator: block1.mutator_set_accumulator_after().unwrap(),
+                    parent_accumulator: block1
+                        .mutator_set_accumulator_after(Network::Testnet(42))
+                        .unwrap(),
                 }));
             let proposal_request = PeerMessage::BlockProposalRequest(BlockProposalRequest::new(
                 block2.body().mast_hash(),
@@ -7027,7 +7225,9 @@ mod tests {
             // The receiver asks, gets the frame, validates and adopts.
             let mut receiver = receiving_node().await;
             let receiver_standing_before = standing(&receiver);
-            let expected = blocks().await[3].mutator_set_accumulator_after().unwrap();
+            let expected = blocks().await[3]
+                .mutator_set_accumulator_after(NETWORK)
+                .unwrap();
             let own_request = ArchivalMutatorSetRequest::solve(
                 tip_hash,
                 0,
@@ -7147,7 +7347,9 @@ mod tests {
                 .await
                 .unwrap();
 
-            let expected = blocks().await[3].mutator_set_accumulator_after().unwrap();
+            let expected = blocks().await[3]
+                .mutator_set_accumulator_after(NETWORK)
+                .unwrap();
             let state = receiver
                 .peer_loop_handler
                 .global_state_lock
@@ -7896,13 +8098,16 @@ mod tests {
                 .await
                 .unwrap();
             let genesis_msh = genesis_block
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(network)
                 .unwrap()
                 .hash();
             assert_eq!(genesis_msh, pctx.kernel.mutator_set_hash);
             assert_ne!(
                 genesis_msh,
-                block1.mutator_set_accumulator_after().unwrap().hash()
+                block1
+                    .mutator_set_accumulator_after(network)
+                    .unwrap()
+                    .hash()
             );
 
             let tx_notification: TransactionNotification = pctx.as_ref().try_into().unwrap();
@@ -8201,7 +8406,9 @@ mod tests {
                 txid: invalid_empty_single_proof_transaction().kernel.txid(),
                 mutator_set_hash: setup
                     .genesis_block
-                    .mutator_set_accumulator_after()
+                    .mutator_set_accumulator_after(
+                        setup.peer_loop_handler.global_state_lock.cli().network,
+                    )
                     .unwrap()
                     .hash(),
                 proof_quality: TransactionProofQuality::SingleProof,
@@ -8216,7 +8423,9 @@ mod tests {
                 txid: invalid_empty_single_proof_transaction().kernel.txid(),
                 mutator_set_hash: setup
                     .genesis_block
-                    .mutator_set_accumulator_after()
+                    .mutator_set_accumulator_after(
+                        setup.peer_loop_handler.global_state_lock.cli().network,
+                    )
                     .unwrap()
                     .hash(),
                 fee: NativeCurrencyAmount::coins(1),
@@ -8436,7 +8645,9 @@ mod tests {
                 fake_valid_deterministic_successor(&Block::genesis(network), network).await;
 
             let msgs = [
-                PeerMessage::BlockProposalNotification(BlockProposalNotification::from(&block1)),
+                PeerMessage::BlockProposalNotification(
+                    BlockProposalNotification::of_proposal(&block1, network).unwrap(),
+                ),
                 PeerMessage::BlockProposal(Box::new(block1)),
             ];
 
@@ -8601,7 +8812,9 @@ mod tests {
             .await;
 
             let mock = Mock::new(vec![
-                Action::Read(PeerMessage::BlockProposalNotification((&block1).into())),
+                Action::Read(PeerMessage::BlockProposalNotification(
+                    BlockProposalNotification::of_proposal(&block1, Network::Testnet(42)).unwrap(),
+                )),
                 Action::Write(PeerMessage::BlockProposalRequest(
                     BlockProposalRequest::new(block1.body().mast_hash()),
                 )),
@@ -8665,7 +8878,13 @@ mod tests {
             )
             .await;
             (
-                PeerMessage::BlockProposalNotification((&block1).into()),
+                PeerMessage::BlockProposalNotification(
+                    BlockProposalNotification::of_proposal(
+                        &block1,
+                        setup.peer_loop_handler.global_state_lock.cli().network,
+                    )
+                    .unwrap(),
+                ),
                 PeerMessage::BlockProposalRequest(BlockProposalRequest::new(
                     block1.body().mast_hash(),
                 )),
@@ -8998,7 +9217,9 @@ mod tests {
                 StdRng::seed_from_u64(5550002).random(),
             )
             .await;
-            let notification = PeerMessage::BlockProposalNotification((&block1).into());
+            let notification = PeerMessage::BlockProposalNotification(
+                BlockProposalNotification::of_proposal(&block1, Network::Testnet(42)).unwrap(),
+            );
             setup
                 .peer_loop_handler
                 .global_state_lock
@@ -9114,7 +9335,9 @@ mod tests {
                 StdRng::seed_from_u64(5550003).random(),
             )
             .await;
-            let notification = PeerMessage::BlockProposalNotification((&block1).into());
+            let notification = PeerMessage::BlockProposalNotification(
+                BlockProposalNotification::of_proposal(&block1, Network::Testnet(42)).unwrap(),
+            );
             let request = PeerMessage::BlockProposalRequest(BlockProposalRequest::new(
                 block1.body().mast_hash(),
             ));
@@ -9234,7 +9457,9 @@ mod tests {
                         .mutator_set_hash(
                             setup
                                 .genesis_block
-                                .mutator_set_accumulator_after()
+                                .mutator_set_accumulator_after(
+                                    setup.peer_loop_handler.global_state_lock.cli().network,
+                                )
                                 .unwrap()
                                 .hash(),
                         )
@@ -9319,7 +9544,9 @@ mod tests {
             let height = setup.genesis_block.header().height;
             let mutator_set_hash = setup
                 .genesis_block
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(
+                    setup.peer_loop_handler.global_state_lock.cli().network,
+                )
                 .unwrap()
                 .hash();
             let txid = TransactionKernelId::default();
@@ -9380,6 +9607,424 @@ mod tests {
         }
     }
 
+    /// Baryon: on networks whose proof of work is RandomX, a block notification
+    /// or a block sent unasked that cannot become the tip is not checked.
+    mod randomx_filters {
+        use neptune_consensus::block::BlockProof;
+        use neptune_consensus::transaction::validity::neptune_proof::Proof;
+        use neptune_primitives::difficulty_control::Difficulty;
+
+        use super::block_proposals::genesis_setup;
+        use super::block_proposals::TestSetup;
+        use super::*;
+
+        const NETWORK: Network = Network::BaryonTestnetMock;
+
+        fn latest_punishment(setup: &TestSetup) -> Option<NegativePeerSanction> {
+            setup
+                .peer_loop_handler
+                .global_state_lock
+                .peers()
+                .with_connected(|connected| {
+                    connected[&setup.peer_loop_handler.peer_id]
+                        .standing
+                        .latest_punishment
+                        .map(|(sanction, _)| sanction)
+                })
+        }
+
+        /// The block of height 1. Its proof of work plays no part here.
+        async fn block_1(setup: &TestSetup) -> Block {
+            fake_valid_block_for_tests(
+                &setup.peer_loop_handler.global_state_lock,
+                StdRng::seed_from_u64(5550031).random(),
+            )
+            .await
+        }
+
+        /// A notification of this block with a header that names a wrong
+        /// difficulty, so that checking it against its parent fails before
+        /// any RandomX. Its cumulative work is the block's.
+        fn notification_with_wrong_difficulty(block: &Block) -> BlockHeaderWithBlockHashWitness {
+            let mut with_witness = BlockHeaderWithBlockHashWitness::new(
+                *block.header(),
+                HeaderToBlockHashWitness::from(block),
+            );
+            let wrong = Difficulty::new([12_345, 0, 0, 0, 0]);
+            assert_ne!(wrong, block.header().difficulty);
+            with_witness.header_mut().difficulty = wrong;
+            with_witness
+        }
+
+        async fn run(setup: &mut TestSetup, message: PeerMessage) {
+            let stream = Mock::new(vec![Action::Read(message), Action::Read(PeerMessage::Bye)]);
+            let from_main = setup.peer_broadcast_tx.subscribe();
+            setup
+                .peer_loop_handler
+                .run(stream, from_main, &mut setup.peer_state)
+                .await
+                .unwrap();
+        }
+
+        #[test]
+        fn a_block_can_become_the_tip_only_with_more_work_at_another_height() {
+            let mut tip = *Block::genesis(NETWORK).header();
+            tip.height = 5u64.into();
+            let more = tip.cumulative_proof_of_work + Difficulty::MINIMUM;
+            let same = tip.cumulative_proof_of_work;
+            assert!(could_become_tip(&tip, 6u64.into(), more));
+            assert!(could_become_tip(&tip, 4u64.into(), more));
+            assert!(!could_become_tip(&tip, 5u64.into(), more));
+            assert!(!could_become_tip(&tip, 6u64.into(), same));
+        }
+
+        #[test]
+        fn fork_reconciliation_reaches_only_heights_near_the_tip() {
+            let mut tip = *Block::genesis(NETWORK).header();
+            tip.height = 1_000u64.into();
+            assert!(within_reconciliation_reach(&tip, 1_100u64.into(), 100));
+            assert!(!within_reconciliation_reach(&tip, 1_101u64.into(), 100));
+            assert!(within_reconciliation_reach(&tip, 901u64.into(), 100));
+            assert!(!within_reconciliation_reach(&tip, 900u64.into(), 100));
+        }
+
+        /// A sibling of this block: the same height and cumulative work, and
+        /// another nonce, so, almost surely, no RandomX work of its own.
+        fn sibling_of(block: &Block, seed: u64) -> Block {
+            let mut sibling = block.clone();
+            let mut pow = sibling.header().pow;
+            pow.nonce = StdRng::seed_from_u64(seed).random();
+            sibling.set_header_pow(pow);
+            assert_ne!(block.hash(), sibling.hash());
+            sibling
+        }
+
+        #[traced_test]
+        #[apply(shared_tokio_runtime)]
+        async fn notification_that_cannot_become_the_tip_is_not_checked() {
+            let mut setup = genesis_setup(cli_args::Args::default_with_network(NETWORK)).await;
+            let block_1 = block_1(&setup).await;
+            setup
+                .peer_loop_handler
+                .global_state_lock
+                .set_new_tip(block_1.clone())
+                .await
+                .unwrap();
+
+            // Checked against its parent, it would be punished: see the next
+            // test.
+            let notification = notification_with_wrong_difficulty(&block_1);
+            run(
+                &mut setup,
+                PeerMessage::BlockNotificationWithPowWitness(Box::new(notification)),
+            )
+            .await;
+            assert_eq!(None, latest_punishment(&setup));
+        }
+
+        #[traced_test]
+        #[apply(shared_tokio_runtime)]
+        async fn notification_that_cannot_become_the_tip_is_not_requested() {
+            // More cumulative work than the tip, at the tip's height: the
+            // fork-choice rule keeps the tip, so the block is not asked for,
+            // now or later.
+            let mut setup = genesis_setup(cli_args::Args::default_with_network(NETWORK)).await;
+            let block_1 = block_1(&setup).await;
+            let mut state = setup.peer_loop_handler.global_state_lock.clone();
+            state.set_new_tip(block_1.clone()).await.unwrap();
+
+            let mut with_witness = BlockHeaderWithBlockHashWitness::new(
+                *block_1.header(),
+                HeaderToBlockHashWitness::from(&block_1),
+            );
+            with_witness.header_mut().cumulative_proof_of_work =
+                block_1.header().cumulative_proof_of_work + Difficulty::MINIMUM;
+            let now = SystemTime::now();
+            run(
+                &mut setup,
+                PeerMessage::BlockNotificationWithPowWitness(Box::new(with_witness)),
+            )
+            .await;
+            assert_eq!(None, latest_punishment(&setup));
+            let peer = setup.peer_loop_handler.peer_id;
+            let later = now + Duration::from_secs(3600);
+            assert!(state
+                .pending_requests()
+                .due_requests(peer, later)
+                .is_empty());
+        }
+
+        #[traced_test]
+        #[apply(shared_tokio_runtime)]
+        async fn notification_that_could_become_the_tip_is_checked() {
+            let mut setup = genesis_setup(cli_args::Args::default_with_network(NETWORK)).await;
+            let block_1 = block_1(&setup).await;
+            let notification = notification_with_wrong_difficulty(&block_1);
+            let announced = (notification.header().height, notification.hash());
+            run(
+                &mut setup,
+                PeerMessage::BlockNotificationWithPowWitness(Box::new(notification)),
+            )
+            .await;
+            assert_eq!(
+                Some(NegativePeerSanction::InvalidBlock(announced)),
+                latest_punishment(&setup)
+            );
+        }
+
+        #[traced_test]
+        #[apply(shared_tokio_runtime)]
+        async fn block_sent_unasked_that_cannot_become_the_tip_is_not_checked() {
+            let mut setup = genesis_setup(cli_args::Args::default_with_network(NETWORK)).await;
+            let block_1 = block_1(&setup).await;
+            let mut state = setup.peer_loop_handler.global_state_lock.clone();
+            state.set_new_tip(block_1.clone()).await.unwrap();
+
+            // A sibling of the tip, which would be punished for its missing
+            // work if it were checked.
+            let sibling = sibling_of(&block_1, 5550032);
+
+            run(
+                &mut setup,
+                PeerMessage::Block(Box::new(sibling.clone().try_into().unwrap())),
+            )
+            .await;
+            assert_eq!(None, latest_punishment(&setup));
+            assert!(
+                !state
+                    .lock_guard()
+                    .await
+                    .chain
+                    .archival_state()
+                    .block_is_stored(sibling.hash())
+                    .await
+            );
+        }
+
+        #[traced_test]
+        #[apply(shared_tokio_runtime)]
+        async fn dropped_block_answers_the_request_for_it() {
+            // The sibling was asked for before block 1 became the tip; when it
+            // arrives it cannot become the tip and is dropped, but its
+            // request is answered, so no stall is counted against the peer.
+            let mut setup = genesis_setup(cli_args::Args::default_with_network(NETWORK)).await;
+            let block_1 = block_1(&setup).await;
+            let sibling = sibling_of(&block_1, 5550036);
+            let object = AnnouncedObject::Block {
+                hash: sibling.hash(),
+                height: sibling.header().height,
+            };
+            let peer = setup.peer_loop_handler.peer_id;
+            let now = SystemTime::now();
+            let mut state = setup.peer_loop_handler.global_state_lock.clone();
+            let announcer = Announcer {
+                verified: true,
+                ..setup.peer_loop_handler.announcer()
+            };
+            let asked = state
+                .pending_requests()
+                .record_announcement(object, announcer, now);
+            assert!(asked, "the sibling was asked for");
+            state.set_new_tip(block_1.clone()).await.unwrap();
+
+            run(
+                &mut setup,
+                PeerMessage::Block(Box::new(sibling.try_into().unwrap())),
+            )
+            .await;
+            assert_eq!(None, latest_punishment(&setup));
+            let later = now + object.request_timeout() + Duration::from_secs(1);
+            let mut pending = state.pending_requests();
+            pending.due_requests(peer, later);
+            assert_eq!(0, pending.take_stalls(peer));
+        }
+
+        #[traced_test]
+        #[apply(shared_tokio_runtime)]
+        async fn block_sent_unasked_beyond_reconciliation_reach_is_not_checked() {
+            // More work than the tip, at a height that fork reconciliation
+            // could not bring down to a stored block: dropped before anything
+            // is asked for or checked. Checked, it would be punished, since
+            // its height does not follow from its parent's.
+            let mut setup = genesis_setup(cli_args::Args::default_with_network(NETWORK)).await;
+            let block_1 = block_1(&setup).await;
+            let threshold = setup
+                .peer_loop_handler
+                .global_state_lock
+                .cli()
+                .sync_mode_threshold;
+            let mut far = block_1;
+            far.set_header_height(u64::try_from(threshold + 1).unwrap().into());
+            run(
+                &mut setup,
+                PeerMessage::Block(Box::new(far.try_into().unwrap())),
+            )
+            .await;
+            assert_eq!(None, latest_punishment(&setup));
+        }
+
+        #[traced_test]
+        #[apply(shared_tokio_runtime)]
+        async fn reconciliation_block_that_is_not_the_named_parent_is_refused_before_its_work() {
+            // Block 2 comes unasked and its parent is unknown, so the node asks
+            // for the parent. The peer sends another block of height 1, which
+            // the header rules accept as block 2's parent. Without the link
+            // check, block 2's missing work would be found by RandomX and
+            // punished as an invalid block.
+            let mut setup = genesis_setup(cli_args::Args::default_with_network(NETWORK)).await;
+            let genesis = setup.genesis_block.clone();
+            let [block_1, block_2] = fake_valid_sequence_of_blocks_for_tests(
+                &genesis,
+                Timestamp::hours(1),
+                StdRng::seed_from_u64(5550034).random(),
+                NETWORK,
+            )
+            .await;
+            let [other_1] = fake_valid_sequence_of_blocks_for_tests(
+                &genesis,
+                Timestamp::hours(1),
+                StdRng::seed_from_u64(5550035).random(),
+                NETWORK,
+            )
+            .await;
+            assert_ne!(other_1.hash(), block_1.hash());
+
+            let stream = Mock::new(vec![
+                Action::Read(PeerMessage::Block(Box::new(
+                    block_2.clone().try_into().unwrap(),
+                ))),
+                Action::Write(PeerMessage::BlockRequestByHash(block_1.hash())),
+                Action::Read(PeerMessage::Block(Box::new(
+                    other_1.clone().try_into().unwrap(),
+                ))),
+                Action::Read(PeerMessage::Bye),
+            ]);
+            let from_main = setup.peer_broadcast_tx.subscribe();
+            setup
+                .peer_loop_handler
+                .run(stream, from_main, &mut setup.peer_state)
+                .await
+                .unwrap();
+            assert_eq!(
+                Some(NegativePeerSanction::ForkResolutionError((
+                    other_1.header().height,
+                    1,
+                    other_1.hash()
+                ))),
+                latest_punishment(&setup)
+            );
+        }
+
+        #[traced_test]
+        #[apply(shared_tokio_runtime)]
+        async fn block_batch_that_this_node_never_asks_for_is_refused() {
+            // Outside sync mode a batch is ignored before it is handled, as
+            // upstream does. In sync mode it is refused before any check;
+            // checked, its empty authentication path would be punished.
+            let mut setup = genesis_setup(cli_args::Args::default_with_network(NETWORK)).await;
+            let block_1 = block_1(&setup).await;
+            let genesis = setup.genesis_block.clone();
+            setup
+                .peer_loop_handler
+                .global_state_lock
+                .lock_guard_mut()
+                .await
+                .net
+                .sync_anchor = Some(crate::state::networking_state::SyncAnchor::new(
+                block_1.header().cumulative_proof_of_work,
+                MmrAccumulator::new_from_leafs(vec![genesis.hash()]),
+                *genesis.header(),
+                genesis.hash(),
+            ));
+            let batch = vec![(block_1.try_into().unwrap(), MmrMembershipProof::new(vec![]))];
+            run(&mut setup, PeerMessage::BlockResponseBatch(batch)).await;
+            assert_eq!(
+                Some(NegativePeerSanction::BatchBlocksUnknownRequest),
+                latest_punishment(&setup)
+            );
+        }
+
+        /// A synced block that its authentication path binds to the sync
+        /// anchor is handed on without a RandomX hash: the sync loop checks
+        /// its work in order (docs/design/randomx.md, D12). Without the path,
+        /// it is hashed on receipt.
+        #[traced_test]
+        #[apply(shared_tokio_runtime)]
+        async fn sync_block_bound_to_the_anchor_is_not_hashed_on_receipt() {
+            let mut setup = genesis_setup(cli_args::Args::default_with_network(NETWORK)).await;
+            let genesis = setup.genesis_block.clone();
+            let [block_1, block_2] = fake_valid_sequence_of_blocks_for_tests(
+                &genesis,
+                Timestamp::hours(1),
+                StdRng::seed_from_u64(5550033).random(),
+                NETWORK,
+            )
+            .await;
+
+            // The test network accepts mock proofs only.
+            let mut block_1 = block_1;
+            block_1.set_proof(BlockProof::SingleProof(Proof::valid_mock()));
+            assert!(
+                !block_1.has_own_proof_of_work(NETWORK),
+                "the test needs a block without work"
+            );
+            let solo_validity = block_1.solo_validate(Timestamp::now(), NETWORK).await;
+            assert!(
+                solo_validity.is_ok(),
+                "the test needs a solo-valid block: {solo_validity:?}"
+            );
+
+            let anchor = MmrAccumulator::new_from_leafs(vec![
+                genesis.hash(),
+                block_1.hash(),
+                block_2.hash(),
+            ]);
+            setup
+                .peer_loop_handler
+                .global_state_lock
+                .lock_guard_mut()
+                .await
+                .net
+                .sync_anchor = Some(crate::state::networking_state::SyncAnchor::new(
+                block_2.header().cumulative_proof_of_work,
+                anchor,
+                *block_2.header(),
+                block_2.hash(),
+            ));
+            let champion = (*block_2.header(), block_2.hash());
+
+            // The caller has checked the path against the anchor; its content
+            // plays no part here.
+            let path = MmrMembershipProof::new(vec![]);
+            setup
+                .peer_loop_handler
+                .receive_sync_block(Box::new(block_1.clone()), champion, Some(path))
+                .await
+                .unwrap();
+            let handed_on = setup.to_main_rx.try_recv();
+            assert!(
+                matches!(&handed_on, Ok(PeerTaskToMain::NewSyncBlock(block, _, Some(_)))
+                    if block.hash() == block_1.hash()),
+                "the bound block goes to the sync loop"
+            );
+            assert_eq!(None, latest_punishment(&setup));
+
+            setup
+                .peer_loop_handler
+                .receive_sync_block(Box::new(block_1.clone()), champion, None)
+                .await
+                .unwrap();
+            assert!(setup.to_main_rx.try_recv().is_err());
+            assert_eq!(
+                Some(NegativePeerSanction::InvalidBlock((
+                    block_1.header().height,
+                    block_1.hash()
+                ))),
+                latest_punishment(&setup)
+            );
+        }
+    }
+
     mod tip_with_parent_accumulator {
         use neptune_consensus::block::block_validation_error::BlockValidationError;
         use neptune_p2p::peer::peer_info::pseudorandom_peer_id;
@@ -9437,7 +10082,7 @@ mod tests {
             state_lock.set_new_tip(block1.clone()).await.unwrap();
             state_lock.set_new_tip(block2.clone()).await.unwrap();
 
-            let parent_accumulator = block1.mutator_set_accumulator_after().unwrap();
+            let parent_accumulator = block1.mutator_set_accumulator_after(network).unwrap();
             assert_eq!(
                 block2.body().transaction_kernel().mutator_set_hash,
                 parent_accumulator.hash()
@@ -9453,7 +10098,7 @@ mod tests {
                 Err(BlockValidationError::AppendixMissingClaim),
                 block2
                     .validate_tip(
-                        &genesis.mutator_set_accumulator_after().unwrap(),
+                        &genesis.mutator_set_accumulator_after(network).unwrap(),
                         now,
                         network
                     )

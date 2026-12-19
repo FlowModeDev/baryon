@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the mutator set after a
+// block takes the network (docs/design/emission.md, 2.3).
+
 mod common;
 
 use common::genesis_node::GenesisNode;
@@ -142,7 +145,9 @@ async fn worker(mut alice: GenesisNode, new_block_source: SourceOfNewBlocks) {
         "Expected block height: {expected_new_height}",
     );
 
-    let tip_msa = tip.mutator_set_accumulator_after().unwrap();
+    let tip_msa = tip
+        .mutator_set_accumulator_after(alice.gsl.cli().network)
+        .unwrap();
     let tx_upgrade_timeout_secs = 30;
     alice
         .wait_until_tx_in_mempool_confirmable(

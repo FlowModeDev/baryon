@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: default network is
+// baryon-testnet-mock.
+
 // The parser that clap derives for `Args` has a large stack frame in
 // unoptimized builds. An `allow` on the struct does not reach the derived code.
 // Older toolchains do not know this lint.
@@ -577,8 +580,10 @@ pub struct Args {
     #[clap(long)]
     pub(crate) identity_file: Option<String>,
 
-    /// Specify network, `main`, `alpha`, `beta`, `testnet`, or `regtest`
-    #[structopt(long, default_value = "main", short)]
+    /// Specify network: `baryon-testnet-mock` (default until the Baryon main net
+    /// launches), `baryon`, or upstream's `main`, `testnet`, `testnet-mock`,
+    /// `regtest`.
+    #[structopt(long, default_value = "baryon-testnet-mock", short)]
     pub network: Network,
 
     /// Max number of membership proofs stored per owned UTXO. Archival nodes
@@ -1317,9 +1322,13 @@ mod tests {
         assert_ne!(a.proving_capability(), b.proving_capability());
     }
 
+    /// Baryon: the command line defaults to the Baryon test network, so that a
+    /// node started without `--network` never joins upstream's main net. The
+    /// enum's own default stays upstream's, which the library code and its
+    /// tests rely on.
     #[test]
-    fn cli_args_default_network_agrees_with_enum_default() {
-        assert_eq!(Args::default().network, Network::default());
+    fn cli_args_default_network_is_the_baryon_test_network() {
+        assert_eq!(Args::default().network, Network::BaryonTestnetMock);
     }
 
     #[test]

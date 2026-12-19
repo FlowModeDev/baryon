@@ -1,3 +1,8 @@
+// Modified by the Baryon project, 2026: the block subsidy takes the
+// network (docs/design/emission.md, section 1.4); so do the mutator set
+// after a block, the guesser's UTXOs and the block test helpers
+// (docs/design/emission.md, 2.3).
+
 use itertools::Itertools;
 use macro_rules_attr::apply;
 use neptune_archival_mmr::ArchivalMmr;
@@ -98,7 +103,7 @@ async fn total_block_subsidy_is_128_coins_regardless_of_guesser_fraction() {
             block_proof_witness.appendix(),
             BlockProof::Invalid,
         );
-        let total_guesser_reward = block1.body().total_guesser_reward().unwrap();
+        let total_guesser_reward = block1.body().total_guesser_reward(network).unwrap();
         let total_miner_reward = total_composer_reward + total_guesser_reward;
         assert_eq!(NativeCurrencyAmount::coins(128), total_miner_reward);
 
@@ -343,6 +348,43 @@ mod block_is_valid {
         .await
         .unwrap();
         (genesis, plus_one_hour, network, block1_proposal)
+    }
+
+    /// Baryon (docs/design/emission.md, 2.4): composing with nothing to merge
+    /// merges the coinbase with the composer's nop, which weighs one word and
+    /// pays no fee. The filter of transactions whose fees do not pay their
+    /// burns must leave it, and the block transaction covers its burn.
+    #[apply(shared_tokio_runtime)]
+    async fn baryon_composer_merges_its_nop() {
+        use neptune_consensus::block::emission;
+
+        let network = Network::BaryonTestnetMock;
+        let genesis = Block::genesis(network);
+        let plus_one_hour = genesis.kernel.header.timestamp + Timestamp::hours(1);
+        let alice = mock_genesis_global_state(
+            2,
+            WalletEntropy::devnet_wallet(),
+            cli_args::Args {
+                guesser_fraction: 0.5,
+                network,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let job_options = TritonVmProofJobOptions::default_with_network(network);
+        let (transaction, _) = create_block_transaction_from(
+            &genesis,
+            alice.clone(),
+            plus_one_hour,
+            job_options,
+            TxMergeOrigin::ExplicitList(vec![]),
+        )
+        .await
+        .unwrap();
+        let kernel = transaction.kernel();
+        assert!(kernel.merge_bit);
+        assert!(emission::block_burn(kernel).is_some_and(|burn| kernel.fee >= burn));
     }
 
     #[traced_test]
@@ -672,10 +714,10 @@ mod guesser_fee_utxos {
             (0.4, guesser_address.into()),
             network,
         );
-        let ars = block1.guesser_fee_addition_records().unwrap();
+        let ars = block1.guesser_fee_addition_records(network).unwrap();
         let ars_from_wallet = block1
             .kernel
-            .guesser_fee_utxos()
+            .guesser_fee_utxos(network)
             .unwrap()
             .iter()
             .map(|utxo| {
@@ -708,13 +750,13 @@ mod guesser_fee_utxos {
             .fee(NativeCurrencyAmount::from_nau(1337.into()))
             .modify(transaction.kernel);
 
-        let mut block = invalid_block_with_transaction(&genesis_block, transaction);
+        let mut block = invalid_block_with_transaction(&genesis_block, transaction, Network::Main);
 
         let guesser_key = GenerationSpendingKey::derive_from_seed(rand::rng().random());
         let guesser_address = guesser_key.to_address();
         block.set_header_guesser_data(guesser_address.into());
 
-        let guesser_fee_utxos = block.kernel.guesser_fee_utxos().unwrap();
+        let guesser_fee_utxos = block.kernel.guesser_fee_utxos(Network::Main).unwrap();
 
         let lock_script_and_witness = guesser_key.lock_script_and_witness();
         assert!(guesser_fee_utxos
@@ -736,7 +778,11 @@ mod guesser_fee_utxos {
         let network = Network::Main;
         let genesis_block = Block::genesis(network);
         assert!(
-            genesis_block.kernel.guesser_fee_utxos().unwrap().is_empty(),
+            genesis_block
+                .kernel
+                .guesser_fee_utxos(network)
+                .unwrap()
+                .is_empty(),
             "Genesis block has no guesser fee UTXOs"
         );
 
@@ -814,8 +860,10 @@ mod guesser_fee_utxos {
         let mut ms = block1.body().mutator_set_accumulator().clone();
 
         // Assumes no packing of mutator set happens on block level.
-        let mutator_set_update_guesser_fees =
-            MutatorSetUpdate::new(vec![], block1.guesser_fee_addition_records().unwrap());
+        let mutator_set_update_guesser_fees = MutatorSetUpdate::new(
+            vec![],
+            block1.guesser_fee_addition_records(network).unwrap(),
+        );
         let mut mutator_set_update_tx = MutatorSetUpdate::new(
             block2.body().transaction_kernel.inputs.clone(),
             block2.body().transaction_kernel.outputs.clone(),
@@ -988,6 +1036,6 @@ async fn relative_guesser_reward() {
     let network = Network::Main;
     for fraction in [0.01, 0.1, 0.5, 0.6, 0.7, 0.8, 0.9, 0.99, 1.0] {
         let block = invalid_empty_block1_with_guesser_fraction(network, fraction).await;
-        assert_eq!(fraction, block.relative_guesser_reward().unwrap());
+        assert_eq!(fraction, block.relative_guesser_reward(network).unwrap());
     }
 }

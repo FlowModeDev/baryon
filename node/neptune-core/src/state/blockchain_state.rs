@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the mutator set after a
+// block takes the network (docs/design/emission.md, 2.3).
+
 use neptune_archive::archival_state::ArchivalState;
 use neptune_consensus::block::pow::LustrationStatus;
 use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
@@ -128,7 +131,7 @@ impl BlockchainState {
             .expect("Reading from archival state must work")
             .map(|block| {
                 block
-                    .mutator_set_accumulator_after()
+                    .mutator_set_accumulator_after(self.light_state().network())
                     .expect("Stored block must have valid MS after")
             })
     }

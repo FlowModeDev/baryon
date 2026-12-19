@@ -1,5 +1,12 @@
+// Modified by the Baryon project, 2026: on networks whose proof
+// of work is RandomX, guessing goes to the module `randomx_guesser`; on the
+// Baryon networks both composers leave out transactions whose fees do not pay
+// their burns and refuse a block transaction that does not cover its burn
+// (docs/design/emission.md, 2.4).
+
 pub(crate) mod guesser_configuration;
 pub mod mock_block_generator;
+mod randomx_guesser;
 use std::cmp::max;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -77,7 +84,7 @@ pub(crate) async fn compose_block_helper(
     // Mock?
     if global_state_lock.cli().network.use_mock_proof() {
         return Ok(Some(
-            mock_compose_block(latest_block, global_state_lock, coinbase_timestamp).await,
+            mock_compose_block(latest_block, global_state_lock, coinbase_timestamp).await?,
         ));
     }
 
@@ -254,7 +261,7 @@ pub(crate) async fn mock_compose_block(
     latest_block: Block,
     global_state_lock: GlobalStateLock,
     coinbase_timestamp: Timestamp,
-) -> (Block, Vec<ExpectedUtxo>) {
+) -> Result<(Block, Vec<ExpectedUtxo>)> {
     let network = global_state_lock.cli().network;
     let next_height = latest_block.header().height.next();
     let gs = global_state_lock.lock_guard().await;
@@ -277,6 +284,13 @@ pub(crate) async fn mock_compose_block(
     );
     drop(gs);
 
+    // Baryon: as in the composer for real proofs, only transactions whose
+    // fees pay their own burns (docs/design/emission.md, 2.4).
+    let txs = txs
+        .into_iter()
+        .filter(|tx| emission::tx_pays_its_burn(network, &tx.kernel))
+        .collect::<Vec<_>>();
+
     let (block, composer_txos) = MockBlockGenerator::mock_successor_no_pow(
         latest_block,
         composer_parameters.clone(),
@@ -287,10 +301,21 @@ pub(crate) async fn mock_compose_block(
         global_state_lock.cli().network,
     );
 
-    (
+    // Baryon: and a block transaction that covers its burn (rule 2.y).
+    if network.is_baryon_family() {
+        let kernel = &block.body().transaction_kernel;
+        let covered = emission::block_burn(kernel).is_some_and(|burn| kernel.fee >= burn);
+        anyhow::ensure!(
+            covered,
+            "the composed block transaction does not cover its burn; a coinbase distribution \
+             with fewer outputs or a larger guesser fraction would"
+        );
+    }
+
+    Ok((
         block,
         composer_parameters.extract_expected_utxos(composer_txos),
-    )
+    ))
 }
 
 /// Attempt to mine a valid block for the network.
@@ -413,6 +438,20 @@ fn guess_worker(
     block.set_header_guesser_data(guesser_address.into());
     if let Some(version) = override_version {
         block.set_header_version(version);
+    }
+
+    // Baryon: where the proof of work is RandomX, the search below is not
+    // used (docs/design/randomx.md, D9).
+    if network.uses_randomx() {
+        randomx_guesser::guess(
+            network,
+            block,
+            sender,
+            threads_to_use,
+            rng_seed,
+            &guess_rate,
+        );
+        return;
     }
 
     assert!(
@@ -644,7 +683,7 @@ pub(crate) async fn create_block_transaction_from(
     tx_merge_origin: TxMergeOrigin,
 ) -> Result<(BlockTransaction, Vec<ExpectedUtxo>)> {
     let predecessor_block_ms = predecessor_block
-        .mutator_set_accumulator_after()
+        .mutator_set_accumulator_after(global_state_lock.cli().network)
         .expect("predecessor should be valid");
     let mutator_set_hash = predecessor_block_ms.hash();
     debug!("Creating block transaction with mutator set hash: {mutator_set_hash}",);
@@ -697,6 +736,19 @@ pub(crate) async fn create_block_transaction_from(
         #[cfg(test)]
         TxMergeOrigin::ExplicitList(transactions) => transactions.to_owned(),
     };
+
+    // Baryon: only transactions whose fees pay their own burns. The mempool
+    // holds no others; an explicit list may (docs/design/emission.md, 2.4).
+    // Filtered before the fallbacks below, which bring transactions that do:
+    // an updated or fixed one from the mempool, or the composer's own nop,
+    // whose one word of weight the block's free weight covers.
+    transactions_to_merge.retain(|tx| {
+        let pays = emission::tx_pays_its_burn(network, &tx.kernel);
+        if !pays {
+            warn!("Leaving out a transaction whose fee does not pay its burn.");
+        }
+        pays
+    });
 
     let old_rules = ConsensusRuleSet::infer_from(network, old_height);
 
@@ -872,13 +924,25 @@ pub(crate) async fn create_block_transaction_from(
     }
 
     let own_expected_utxos = composer_parameters.extract_expected_utxos(composer_txos);
+    let block_transaction: BlockTransaction = block_transaction
+        .try_into()
+        .expect("Must have merged at least once");
 
-    Ok((
-        block_transaction
-            .try_into()
-            .expect("Must have merged at least once"),
-        own_expected_utxos,
-    ))
+    // Baryon: the block's fee must cover its burn (rule 2.y). With fees that
+    // pay their own burns this holds by subadditivity, unless the coinbase
+    // transaction alone weighs more than the free weight and pays the guesser
+    // too little; then this composition would make an invalid block.
+    if network.is_baryon_family() {
+        let kernel = block_transaction.kernel();
+        let covered = emission::block_burn(kernel).is_some_and(|burn| kernel.fee >= burn);
+        anyhow::ensure!(
+            covered,
+            "the composed block transaction does not cover its burn; a coinbase distribution \
+             with fewer outputs or a larger guesser fraction would"
+        );
+    }
+
+    Ok((block_transaction, own_expected_utxos))
 }
 
 ///
@@ -1357,7 +1421,7 @@ pub(crate) mod tests {
                     vec![],
                     outputs,
                     previous_block
-                        .mutator_set_accumulator_after()
+                        .mutator_set_accumulator_after(network)
                         .unwrap()
                         .hash(),
                     proof_size,
@@ -1943,7 +2007,9 @@ pub(crate) mod tests {
                     second.body(),
                     second.header().height,
                     genesis_block.hash(),
-                    &genesis_block.mutator_set_accumulator_after().unwrap(),
+                    &genesis_block
+                        .mutator_set_accumulator_after(network)
+                        .unwrap(),
                     network,
                 )
                 .last()
@@ -1983,8 +2049,10 @@ pub(crate) mod tests {
         not_the_tip.set_header_version(BFieldElement::new(1));
         assert_ne!(genesis_block.hash(), not_the_tip.hash());
         assert_eq!(
-            genesis_block.mutator_set_accumulator_after().unwrap(),
-            not_the_tip.mutator_set_accumulator_after().unwrap()
+            genesis_block
+                .mutator_set_accumulator_after(network)
+                .unwrap(),
+            not_the_tip.mutator_set_accumulator_after(network).unwrap()
         );
 
         let proposal = compose_block_helper(not_the_tip, alice, now, job_options)
@@ -2326,7 +2394,10 @@ pub(crate) mod tests {
             let transaction = make_mock_transaction_with_mutator_set_hash(
                 vec![],
                 vec![],
-                prev_block.mutator_set_accumulator_after().unwrap().hash(),
+                prev_block
+                    .mutator_set_accumulator_after(network)
+                    .unwrap()
+                    .hash(),
             );
 
             let guesser_key = GenerationSpendingKey::derive_from_seed(rng.random());
@@ -2879,7 +2950,10 @@ pub(crate) mod tests {
             let transaction = make_mock_transaction_with_mutator_set_hash(
                 vec![],
                 vec![],
-                prev_block.mutator_set_accumulator_after().unwrap().hash(),
+                prev_block
+                    .mutator_set_accumulator_after(network)
+                    .unwrap()
+                    .hash(),
             );
 
             // gen guesser key
@@ -2956,7 +3030,10 @@ pub(crate) mod tests {
         let transaction = make_mock_transaction_with_mutator_set_hash(
             vec![],
             vec![],
-            genesis.mutator_set_accumulator_after().unwrap().hash(),
+            genesis
+                .mutator_set_accumulator_after(network)
+                .unwrap()
+                .hash(),
         );
         let block_template = MockBlockGenerator::mock_block_from_tx_without_pow(
             genesis.clone(),
@@ -3002,7 +3079,10 @@ pub(crate) mod tests {
         let transaction = make_mock_transaction_with_mutator_set_hash(
             vec![],
             vec![],
-            genesis.mutator_set_accumulator_after().unwrap().hash(),
+            genesis
+                .mutator_set_accumulator_after(network)
+                .unwrap()
+                .hash(),
         );
         let block_template = MockBlockGenerator::mock_block_from_tx_without_pow(
             genesis.clone(),

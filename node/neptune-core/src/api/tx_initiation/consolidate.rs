@@ -1,6 +1,13 @@
+// Modified by the Baryon project, 2026: on the Baryon networks
+// the fee also pays the burn of the transaction's weight, and a consolidation
+// whose fee falls short is refused before it is recorded
+// (docs/design/emission.md, 2.4).
+
+use std::cmp::max;
 use std::sync::Arc;
 
 use itertools::Itertools;
+use neptune_consensus::block::emission;
 use neptune_consensus::proof_abstractions::tx_proving_capability::TxProvingCapability;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use neptune_primitives::timestamp::Timestamp;
@@ -111,6 +118,20 @@ impl TransactionInitiator {
             TxProvingCapability::SingleProof => CONSOLIDATION_FEE_SP,
         };
 
+        // Baryon: the fee also pays the burn of the transaction's weight
+        // (docs/design/emission.md, 2.4): its inputs, its one output and that
+        // output's on-chain notification, with the list's length word.
+        let network = self.global_state_lock.cli().network;
+        let fee = if network.is_baryon_family() {
+            let announcement_words = emission::NOTIFICATION_WORDS_BOUND + 1;
+            usize::try_from(announcement_words)
+                .ok()
+                .and_then(|words| emission::min_burn_fee_of_counts(num_used_inputs, 1, words))
+                .map_or(fee, |floor| max(fee, floor))
+        } else {
+            fee
+        };
+
         let Some(output_amount) = unlocked_amount.checked_sub(&fee) else {
             return Err(ConsolidationError::Dust {
                 amount: unlocked_amount,
@@ -139,6 +160,19 @@ impl TransactionInitiator {
                 CreateTxError::RequiresLustration,
             ));
         };
+
+        // Baryon: the weight as built, lustration announcements included,
+        // which the estimate above may not cover; refused here rather than
+        // recorded (docs/design/emission.md, 2.4).
+        if network.is_baryon_family() {
+            let kernel = tx_details.primitive_witness().kernel;
+            let minimum = emission::tx_min_burn_fee(&kernel);
+            if let Some(minimum) = minimum.filter(|minimum| fee < *minimum) {
+                return Err(ConsolidationError::CreateTxError(
+                    CreateTxError::FeeBelowBurn { fee, minimum },
+                ));
+            }
+        }
 
         let pw = self.generate_witness_proof(Arc::new(tx_details.clone()));
         let artifacts = self.assemble_transaction_artifacts(tx_details, pw)?;

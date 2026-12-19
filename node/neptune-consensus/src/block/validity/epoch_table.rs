@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the subsidy of an epoch
+// with the generation offset as a parameter (docs/design/emission.md, 1.4).
+
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::block_height::BLOCKS_PER_GENERATION;
 use neptune_primitives::block_height::NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT;
@@ -100,9 +103,21 @@ impl Epoch {
     /// equivalent height, counting the blocks skipped at the reboot, halved
     /// once more per speedup.
     pub fn block_subsidy(&self, height: BlockHeight) -> NativeCurrencyAmount {
+        self.block_subsidy_with_offset(height, NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT)
+    }
+
+    /// Baryon: as [`Self::block_subsidy`], with the offset that the count of
+    /// generations adds to the equivalent height as a parameter: upstream's
+    /// 21,310 blocks, or 0 on the Baryon networks (docs/design/emission.md,
+    /// section 1.4). The program's `BlockSubsidy` snippet computes the same.
+    pub fn block_subsidy_with_offset(
+        &self,
+        height: BlockHeight,
+        generation_offset: u64,
+    ) -> NativeCurrencyAmount {
         let generation = self
             .equivalent_height(height)
-            .saturating_add(NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT)
+            .saturating_add(generation_offset)
             / BLOCKS_PER_GENERATION;
         let halvings = generation.saturating_add(self.speedup_log2.value());
         let mut subsidy = INITIAL_BLOCK_SUBSIDY;

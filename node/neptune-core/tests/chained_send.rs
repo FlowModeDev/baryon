@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the mutator set after a
+// block takes the network (docs/design/emission.md, 2.3).
+
 //! End-to-end scenarios for the transaction-chaining pipeline, on a connected
 //! regtest cluster with mock proofs so that no real proving is needed.
 
@@ -434,7 +437,7 @@ pub async fn stranded_link_transaction_is_updated_to_the_new_tip() -> anyhow::Re
             .await
             .chain
             .tip()
-            .mutator_set_accumulator_after()?
+            .mutator_set_accumulator_after(node.gsl.cli().network)?
             .hash();
         assert_ne!(stale_mutator_set_hash, tip_mutator_set_hash);
         node.wait_until_link_tx_synced(link_txid, tip_mutator_set_hash, timeout_secs)

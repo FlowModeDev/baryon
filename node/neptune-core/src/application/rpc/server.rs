@@ -1,3 +1,9 @@
+// Modified by the Baryon project, 2026: no Tip5 puzzles on networks
+// whose proof of work is RandomX; the block subsidy takes the network
+// (docs/design/emission.md, 1.4); the PoW puzzle, the mutator set after a
+// block and the block test helpers take the network (docs/design/emission.md,
+// 2.3).
+
 //! implements an RPC server and client based on [tarpc]
 //!
 //! request and response data is json serialized.
@@ -2227,6 +2233,7 @@ impl NeptuneRPCServer {
         mut proposal: Block,
     ) -> RpcResult<Option<ProofOfWorkPuzzle>> {
         let network = self.state.cli().network;
+        Self::refuse_tip5_puzzles_on_randomx_networks(network)?;
 
         let mut state = self.state.lock_guard_mut().await;
         let next_rules = ConsensusRuleSet::infer_from(network, proposal.header().height);
@@ -2238,7 +2245,7 @@ impl NeptuneRPCServer {
         };
 
         proposal.set_header_guesser_data(guesser_address.into());
-        let puzzle = ProofOfWorkPuzzle::new(proposal.clone(), difficulty);
+        let puzzle = ProofOfWorkPuzzle::new(proposal.clone(), difficulty, network);
 
         // Record block proposal in case of guesser-success, for later
         // retrieval. But limit number of blocks stored this way.
@@ -2254,6 +2261,18 @@ impl NeptuneRPCServer {
             .insert(puzzle.id, proposal);
 
         Ok(Some(puzzle))
+    }
+
+    /// Baryon: a Tip5 puzzle states a threshold that is false where the proof
+    /// of work is RandomX (docs/design/randomx.md, D10).
+    fn refuse_tip5_puzzles_on_randomx_networks(network: Network) -> RpcResult<()> {
+        if network.uses_randomx() {
+            return Err(error::RpcError::Failed(format!(
+                "{network} has RandomX proof of work, for which no puzzle is served yet"
+            )));
+        }
+
+        Ok(())
     }
 
     /// Verify a pow solution and send it to main loop if it is valid.
@@ -4109,6 +4128,7 @@ impl RPC for NeptuneRPCServer {
     ) -> RpcResult<Option<ProofOfWorkPuzzle>> {
         log_slow_scope!(fn_name!());
         token.auth(&self.valid_tokens)?;
+        Self::refuse_tip5_puzzles_on_randomx_networks(self.state.cli().network)?;
 
         let (proposal, guesser_address) = {
             let state = self.state.lock_guard().await;
@@ -4135,6 +4155,7 @@ impl RPC for NeptuneRPCServer {
     ) -> RpcResult<Option<ProofOfWorkPuzzle>> {
         log_slow_scope!(fn_name!());
         token.auth(&self.valid_tokens)?;
+        Self::refuse_tip5_puzzles_on_randomx_networks(self.state.cli().network)?;
 
         let Some(proposal) = self
             .state
@@ -4161,6 +4182,7 @@ impl RPC for NeptuneRPCServer {
         token.auth(&self.valid_tokens)?;
 
         let network = self.state.cli().network;
+        Self::refuse_tip5_puzzles_on_randomx_networks(network)?;
         let (mut proposal, difficulty) = {
             let global_state = self.state.lock_guard().await;
             let Some(proposal) = global_state
@@ -4184,7 +4206,7 @@ impl RPC for NeptuneRPCServer {
 
         proposal.set_header_guesser_data(guesser_fee_address.into());
 
-        let puzzle = ProofOfWorkPuzzle::new(proposal.clone(), difficulty);
+        let puzzle = ProofOfWorkPuzzle::new(proposal.clone(), difficulty, network);
 
         Ok(Some((proposal, puzzle)))
     }
@@ -5619,7 +5641,7 @@ mod tests {
             kernel: transaction_kernel,
             proof: TransactionProof::invalid(),
         };
-        let block = invalid_block_with_transaction(&Block::genesis(network), transaction);
+        let block = invalid_block_with_transaction(&Block::genesis(network), transaction, network);
         rpc_server.state.set_new_tip(block.clone()).await.unwrap();
 
         let token = cookie_token(&rpc_server).await;
@@ -5815,7 +5837,7 @@ mod tests {
             proof: TransactionProof::invalid(),
         };
         let fee = tx_block1.kernel.fee;
-        let block1 = invalid_block_with_transaction(&Block::genesis(network), tx_block1);
+        let block1 = invalid_block_with_transaction(&Block::genesis(network), tx_block1, network);
         let set_new_tip_result = rpc_server.state.set_new_tip(block1.clone()).await;
         assert!(fee.is_negative() == set_new_tip_result.is_err());
 
@@ -6101,7 +6123,9 @@ mod tests {
         assert_eq!(BlockHeight::genesis(), resp.tip_height);
         assert_eq!(genesis_block.hash(), resp.tip_hash);
         assert_eq!(
-            genesis_block.mutator_set_accumulator_after().unwrap(),
+            genesis_block
+                .mutator_set_accumulator_after(network)
+                .unwrap(),
             resp.tip_mutator_set
         );
         assert_eq!(1, resp.membership_proofs.len());
@@ -6179,7 +6203,7 @@ mod tests {
             block1.set_header_guesser_data(guesser_address.into());
 
             let guess_challenge =
-                ProofOfWorkPuzzle::new(block1.clone(), genesis.header().difficulty);
+                ProofOfWorkPuzzle::new(block1.clone(), genesis.header().difficulty, network);
             assert_eq!(guess_challenge.prev_block, genesis.hash());
 
             let pow: BlockPow = random();
@@ -6451,7 +6475,7 @@ mod tests {
                 block1.set_header_guesser_data(guesser_address.into());
                 assert_eq!(block1.hash(), resulting_block_hash);
                 assert_eq!(
-                    block1.body().total_guesser_reward().unwrap(),
+                    block1.body().total_guesser_reward(network).unwrap(),
                     pow_puzzle.total_guesser_reward
                 );
 
@@ -6632,6 +6656,7 @@ mod tests {
                     let block2 = invalid_block_with_transaction(
                         &block1,
                         tx_artifacts.transaction.clone().into(),
+                        network,
                     );
                     let block3 = invalid_empty_block(&block2, network);
 
@@ -6823,6 +6848,7 @@ mod tests {
                 let block2 = invalid_block_with_transaction(
                     &block1,
                     tx_artifacts.transaction.clone().into(),
+                    network,
                 );
                 let block3 = invalid_empty_block(&block2, network);
 
@@ -6857,6 +6883,7 @@ mod tests {
                         let block4 = invalid_block_with_transaction(
                             &block3,
                             spending_tx_artifacts.transaction.clone().into(),
+                            network,
                         );
                         bob.state.set_new_tip(block4.clone()).await?;
                     }
@@ -7084,7 +7111,8 @@ mod tests {
                     let block_height = state_lock.chain.tip().header().height;
                     let new_balance =
                         wallet_status.confirmed_available_balance(block_height, timestamp);
-                    let mut expected_balance = Block::block_subsidy(block_1.header().height);
+                    let mut expected_balance =
+                        Block::block_subsidy(network, block_1.header().height);
                     expected_balance.div_two();
                     assert_eq!(
                         expected_balance, new_balance,

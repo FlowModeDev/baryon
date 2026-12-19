@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: on networks whose proof
+// of work is RandomX, `validate_against_parent` checks the RandomX rule.
+
 use std::fmt::Display;
 
 #[cfg(any(test, feature = "arbitrary-impls"))]
@@ -29,6 +32,7 @@ use crate::block::block_kernel::BlockKernelField;
 use crate::block::guesser_receiver_data::GuesserReceiverData;
 use crate::block::pow::Pow;
 use crate::block::pow::PowMastPaths;
+use crate::block::randomx_pow;
 use crate::consensus_rule_set::ConsensusRuleSet;
 
 pub const BLOCK_HEADER_VERSION: BFieldElement = BFieldElement::new(0);
@@ -361,6 +365,17 @@ impl BlockHeaderWithBlockHashWitness {
 
         if header.cumulative_proof_of_work != parent.cumulative_proof_of_work + difficulty {
             return Err(BlockHeaderValidationError::CumulativeProofOfWork);
+        }
+
+        // Baryon: where the proof of work is RandomX, its rule is the whole
+        // check, with no exemption (docs/design/randomx.md, D4 and D6). The
+        // height is linked to the parent's above.
+        if network.uses_randomx() {
+            return if randomx_pow::block_has_work(network, header, self.hash()) {
+                Ok(())
+            } else {
+                Err(BlockHeaderValidationError::ProofOfWork)
+            };
         }
 
         // Like `Block::has_proof_of_work`, demand no proof of work from a block

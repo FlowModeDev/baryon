@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the block test helpers and
+// the PoW puzzle take the network (docs/design/emission.md, 2.3).
+
 use std::sync::Arc;
 
 use futures::channel::oneshot;
@@ -203,7 +206,7 @@ async fn fake_valid_block_from_block_tx_for_tests(
     } else {
         block.header().difficulty
     };
-    let pow = ProofOfWorkPuzzle::new(block.clone(), difficulty).solve(consensus_rule_set);
+    let pow = ProofOfWorkPuzzle::new(block.clone(), difficulty, network).solve(consensus_rule_set);
     block.set_header_pow(pow);
 
     block
@@ -333,7 +336,7 @@ pub(crate) async fn guess_for_tests(proposal: &mut Block, state: &GlobalStateLoc
     } else {
         proposal.header().difficulty
     };
-    let pow = ProofOfWorkPuzzle::new(proposal.clone(), difficulty).solve(rules);
+    let pow = ProofOfWorkPuzzle::new(proposal.clone(), difficulty, network).solve(rules);
     proposal.set_header_pow(pow);
 }
 
@@ -435,7 +438,7 @@ pub(crate) async fn block_with_outputs(
     let parent_block = light_state.tip();
     let timestamp = parent_block.header().timestamp + Timestamp::months(7);
     let tx = send_coins(gsl, outputs, timestamp).await;
-    invalid_block_with_transaction(parent_block, tx)
+    invalid_block_with_transaction(parent_block, tx, gsl.cli().network)
 }
 
 mod tests {

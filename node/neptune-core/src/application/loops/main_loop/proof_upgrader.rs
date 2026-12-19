@@ -1,6 +1,11 @@
+// Modified by the Baryon project, 2026: on the Baryon networks an
+// upgrader leaves enough of a raised transaction's fee to pay its burn
+// (docs/design/emission.md, 2.4).
+
 use std::sync::Arc;
 
 use itertools::Itertools;
+use neptune_consensus::block::emission;
 use neptune_consensus::block::mutator_set_update::MutatorSetCatchUp;
 use neptune_consensus::chaintx::cast::cast;
 use neptune_consensus::chaintx::chain::chain;
@@ -1117,11 +1122,17 @@ pub(super) async fn get_upgrade_task_from_mempool(
     // Decide whether there is a worthwhile ProofCollection to raise while the
     // mempool is still borrowed, and only clone the (potentially large)
     // ProofCollection when we are actually going to build the job.
+    let network = global_state.cli().network;
     let proof_collection_candidate = global_state
         .mempool()
         .preferred_proof_collection(num_proofs_threshold, upgrade_filter)
         .and_then(|(kernel, proof, upgrade_priority)| {
-            let gobbling_potential = kernel.fee.lossy_f64_fraction_mul(gobbling_fraction);
+            // Baryon: and what is left of the fee pays the raised
+            // transaction's burn.
+            let gobbling_potential = kernel
+                .fee
+                .lossy_f64_fraction_mul(gobbling_fraction)
+                .min(emission::gobble_limit(network, kernel));
             let upgrade_incentive =
                 upgrade_priority.incentive_given_gobble_potential(gobbling_potential);
             upgrade_incentive
@@ -1295,7 +1306,7 @@ mod tests {
 
         let network = Network::Main;
         let mutator_set_hash = Block::genesis(network)
-            .mutator_set_accumulator_after()
+            .mutator_set_accumulator_after(network)
             .unwrap()
             .hash();
         let [tx] = make_plenty_mock_transaction_supported_by_invalid_single_proofs(1)

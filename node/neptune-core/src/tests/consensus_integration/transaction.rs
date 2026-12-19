@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the mutator set after a
+// block takes the network (docs/design/emission.md, 2.3).
+
 use macro_rules_attr::apply;
 use neptune_consensus::block::Block;
 use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
@@ -28,7 +31,7 @@ async fn disallow_empty_transaction_with_non_zero_fee() {
     let network = Network::Testnet(42);
     let genesis = Block::genesis(network);
 
-    let msa = genesis.mutator_set_accumulator_after().unwrap();
+    let msa = genesis.mutator_set_accumulator_after(network).unwrap();
     let now = network.launch_date() + Timestamp::hours(12);
     let cheated_fee = NativeCurrencyAmount::coins(100);
     let fee_tx = TransactionDetails::new_without_coinbase(

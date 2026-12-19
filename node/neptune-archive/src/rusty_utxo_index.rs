@@ -1,3 +1,7 @@
+// Modified by the Baryon project, 2026: indexing a block takes the
+// network, whose burn may change its addition records
+// (docs/design/emission.md, 2.3).
+
 use std::collections::HashSet;
 
 use anyhow::Result;
@@ -12,6 +16,7 @@ use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
 use neptune_primitives::announcement_flag::AnnouncementFlag;
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::data_directory::DataDirectory;
+use neptune_primitives::network::Network;
 use serde::Deserialize;
 use serde::Serialize;
 use tasm_lib::prelude::Digest;
@@ -303,7 +308,10 @@ impl RustyUtxoIndex {
     /// This method is idempotent, meaning that it does not alter the index if
     /// the same block is indexed twice, apart from the [`Self::sync_label`]
     /// which always points to the latest blocks that was indexed.
-    pub(crate) async fn index_block(&mut self, block: &Block) {
+    ///
+    /// Baryon: on the network of the chain, whose burn may change the
+    /// block's addition records.
+    pub(crate) async fn index_block(&mut self, block: &Block, network: Network) {
         let hash = block.hash();
         let height = block.header().height;
 
@@ -362,7 +370,7 @@ impl RustyUtxoIndex {
         // Loop over all addition records to maintain addition record to block
         // mapping.
         for addition_record in block
-            .all_addition_records()
+            .all_addition_records(network)
             .expect("Block must have mutator set update")
         {
             let addition_record = UtxoIndexKey::BlocksByAdditionRecord(addition_record);

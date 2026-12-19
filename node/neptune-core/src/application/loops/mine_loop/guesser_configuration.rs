@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: documented what a seed
+// means on networks whose proof of work is RandomX.
+
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
@@ -10,6 +13,10 @@ use tasm_lib::triton_vm::prelude::BFieldElement;
 pub(crate) struct GuessingConfiguration {
     pub(crate) num_guesser_threads: Option<usize>,
     pub(crate) address: ReceivingAddress,
+
+    /// With a seed, the block that guessing finds depends on the seed alone.
+    /// On networks whose proof of work is RandomX that holds because the
+    /// search then runs on one thread (`randomx_guesser::guess`).
     pub(crate) override_rng_seed: Option<u64>,
     pub(crate) override_timestamp: Option<Timestamp>,
 

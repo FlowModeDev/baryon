@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the mutator set after the
+// parent depends on the network (docs/design/emission.md, 2.3).
+
 use std::ops::Deref;
 
 #[cfg(any(test, feature = "arbitrary-impls"))]
@@ -137,7 +140,7 @@ impl BlockAppendix {
         )];
         if consensus_rule_set.requires_predecessor_claim() {
             let mutator_set = parent
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(network)
                 .expect("parent must have a fee");
             claims.push(PredecessorIsValid::claim_about(
                 parent,
@@ -216,7 +219,7 @@ mod tests {
         for network in [Network::Main, Network::RegTest] {
             let genesis = Block::genesis(network);
             let block1 = invalid_empty_block(&genesis, network);
-            let mutator_set = genesis.mutator_set_accumulator_after().unwrap();
+            let mutator_set = genesis.mutator_set_accumulator_after(network).unwrap();
             let required = BlockAppendix::consensus_claims(
                 block1.body(),
                 block1.header().height,

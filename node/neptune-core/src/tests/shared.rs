@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the mutator set after a
+// block takes the network (docs/design/emission.md, 2.3).
+
 use std::fmt::Debug;
 use std::pin::Pin;
 
@@ -212,7 +215,9 @@ pub(crate) async fn fake_create_block_transaction_for_tests(
         // create the nop-tx and merge into the coinbase transaction to set the
         // merge bit to allow the tx to be included in a block.
         let nop_details = TransactionDetails::nop(
-            predecessor_block.mutator_set_accumulator_after().unwrap(),
+            predecessor_block
+                .mutator_set_accumulator_after(network)
+                .unwrap(),
             timestamp,
             network,
         );
@@ -252,7 +257,7 @@ pub(crate) async fn wallet_state_has_all_valid_mps(
         match current_mp {
             Some(mp) => {
                 if !tip_block
-                    .mutator_set_accumulator_after()
+                    .mutator_set_accumulator_after(wallet_state.configuration.network())
                     .unwrap()
                     .verify(Tip5::hash(&monitored_utxo.utxo), &mp)
                 {

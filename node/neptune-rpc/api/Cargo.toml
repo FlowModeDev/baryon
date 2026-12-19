@@ -1,3 +1,5 @@
+# Modified by the Baryon project, 2026: the repository points at Baryon.
+
 [package]
 name = "neptune-rpc-api"
 description = "Neptune JSON-RPC API contract: the RpcApi trait and its data-transfer model types"
@@ -6,7 +8,7 @@ version = "0.21.0"
 edition = "2024"
 license = "Apache-2.0"
 
-repository = "https://github.com/Neptune-Crypto/neptune-core/"
+repository = "https://github.com/FlowModeDev/baryon"
 
 [features]
 # exposes test-support helpers (e.g. RpcBlockTemplateMetadata::solve) and

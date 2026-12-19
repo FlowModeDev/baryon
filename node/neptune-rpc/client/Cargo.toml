@@ -1,3 +1,5 @@
+# Modified by the Baryon project, 2026: the repository points at Baryon.
+
 [package]
 name = "neptune-rpc-client"
 description = "library for interacting with neptune-cash's JSON-RPC"
@@ -6,7 +8,7 @@ version = "0.21.0"
 edition = "2024"
 license = "Apache-2.0"
 
-repository = "https://github.com/Neptune-Crypto/neptune-core/"
+repository = "https://github.com/FlowModeDev/baryon"
 
 [dependencies]
 reqwest = { version = "0.12.24", default-features = false, features = [

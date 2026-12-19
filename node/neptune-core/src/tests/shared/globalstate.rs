@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the network is passed where
+// the node's state now takes it (docs/design/emission.md, 2.3).
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::str::FromStr;
@@ -80,6 +83,7 @@ pub(crate) async fn mock_genesis_global_state_with_block(
         cli.max_mempool_size,
         cli.proving_capability(),
         &genesis_block,
+        cli.network,
     );
 
     let configuration = WalletConfiguration::new(&data_dir).absorb_options(&cli);

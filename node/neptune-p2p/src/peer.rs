@@ -1,3 +1,10 @@
+// Modified by the Baryon project, 2026: on networks whose proof of
+// work is RandomX, a sync challenge response also shows the work of each
+// sampled block's parent; the response's validity and its work are separate
+// checks, so that the work can be checked after every proof; and the
+// plausibility check of its cumulative work refuses heights out of order
+// instead of panicking.
+
 pub mod archival_mutator_set_request;
 pub mod handshake_data;
 pub mod link_tx_notification;
@@ -1004,28 +1011,41 @@ impl SyncChallengeResponse {
         let pow_witnesses_form_chain_from_tip =
             Self::pow_witnesses_form_chain_from_tip(tip.hash(), &self.pow_witnesses);
 
+        // Baryon: where the proof of work is RandomX, the tip's work can cost
+        // a cache build for an epoch the peer chooses, so it is left to
+        // `is_valid`, which checks it after the tip's validity.
         self.blocks
             .iter()
             .zip(issued_challenge.challenge.challenges.iter())
             .all(|((_, child), challenge_height)| child.header.height == *challenge_height)
             && issued_challenge.challenge.tip_digest == tip.hash()
             && issued_challenge.accumulated_pow == tip.header().cumulative_proof_of_work
-            && tip.has_proof_of_work(network, tip_parent.header())
+            && (network.uses_randomx() || tip.has_proof_of_work(network, tip_parent.header()))
             && pow_witnesses_form_chain_from_tip
     }
 
     /// Determine whether the proofs in `SyncChallengeResponse` are valid. Also
     /// checks proof-of-work.
+    ///
+    /// Baryon: the two halves, [`Self::is_valid_except_work`] and
+    /// [`Self::shows_work`], are also public, so that where the proof of work
+    /// is RandomX the work is checked only after every proof, and one
+    /// response at a time.
     pub async fn is_valid(&self, now: Timestamp, network: Network) -> bool {
+        self.is_valid_except_work(now, network).await && self.shows_work(network)
+    }
+
+    /// Every check of [`Self::is_valid`] except proof-of-work: the tip is valid
+    /// against its parent, and each sampled child is in the tip's block MMR
+    /// and valid against its parent.
+    pub async fn is_valid_except_work(&self, now: Timestamp, network: Network) -> bool {
         let Ok(tip_predecessor) = Block::try_from(self.tip_parent.clone()) else {
             return false;
         };
         let Ok(tip) = Block::try_from(self.tip.clone()) else {
             return false;
         };
-        if !tip.is_valid(&tip_predecessor, now, network).await
-            || !tip.has_proof_of_work(network, tip_predecessor.header())
-        {
+        if !tip.is_valid(&tip_predecessor, now, network).await {
             return false;
         }
 
@@ -1050,14 +1070,55 @@ impl SyncChallengeResponse {
                 return false;
             };
 
-            if !child.is_valid(&parent, now, network).await
-                || !child.has_proof_of_work(network, parent.header())
+            if !child.is_valid(&parent, now, network).await {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    /// The proof-of-work checks of [`Self::is_valid`]: the tip's against its
+    /// parent and each sampled child's against its parent; where the proof of
+    /// work is RandomX, also each of those parents' own work.
+    pub fn shows_work(&self, network: Network) -> bool {
+        let Ok(tip_predecessor) = Block::try_from(self.tip_parent.clone()) else {
+            return false;
+        };
+        let Ok(tip) = Block::try_from(self.tip.clone()) else {
+            return false;
+        };
+        if !tip.has_proof_of_work(network, tip_predecessor.header())
+            || !Self::parent_shows_work(network, &tip_predecessor)
+        {
+            return false;
+        }
+
+        for (parent, child) in self.blocks.iter() {
+            let (Ok(parent), Ok(child)) = (
+                Block::try_from(parent.clone()),
+                Block::try_from(child.clone()),
+            ) else {
+                return false;
+            };
+            if !child.has_proof_of_work(network, parent.header())
+                || !Self::parent_shows_work(network, &parent)
             {
                 return false;
             }
         }
 
         true
+    }
+
+    /// Baryon: where the proof of work is RandomX, a block's proof no longer
+    /// vouches for the work of its ancestors, so the response shows the work
+    /// of each sampled block's parent natively too (docs/design/randomx.md,
+    /// section 8). The genesis block carries none. Upstream networks: true.
+    fn parent_shows_work(network: Network, parent: &Block) -> bool {
+        !network.uses_randomx()
+            || parent.header().height.is_genesis()
+            || parent.has_own_proof_of_work(network)
     }
 
     /// Determine whether the claimed evolution of the cumulative proof-of-work
@@ -1083,6 +1144,20 @@ impl SyncChallengeResponse {
             self.tip_parent.header.difficulty,
         )])
         .collect_vec();
+
+        // Baryon: on networks whose proof of work is RandomX this check runs
+        // before `is_valid`, while nothing has tied these heights together
+        // yet. Heights that go down are no chain; refusing them here also
+        // keeps the conversions below from panicking.
+        let heights_do_not_decrease = parent_triples
+            .iter()
+            .tuple_windows()
+            .all(|(start, stop)| start.0 <= stop.0);
+        if !heights_do_not_decrease {
+            warn!("Heights in sync challenge response decrease.");
+            return false;
+        }
+
         let cumulative_pow_evolution_okay = parent_triples.iter().copied().tuple_windows().all(
             |((start_height, start_cpow, start_difficulty), (stop_height, stop_cpow, _))| {
                 let max_pow = max_cumulative_pow_after(
@@ -1111,6 +1186,11 @@ impl SyncChallengeResponse {
             return false;
         };
         let span = last.height - first.height;
+        // Baryon: as above; the tip lies above every sampled block, and its
+        // cumulative work exceeds theirs.
+        if span <= 0 || total_pow_increase == BigUint::from(0u32) {
+            return false;
+        }
         let average_difficulty = total_pow_increase.to_f64().unwrap() / (span as f64);
         debug_assert!(
             average_difficulty > 0.0,
@@ -1380,6 +1460,146 @@ mod tests {
             let json = serde_json::to_string(&message).unwrap();
             assert!(json.contains(&format!("\"{kind}\"")), "{json}");
         }
+    }
+
+    /// Baryon: an empty block after `parent` on this network whose RandomX
+    /// work (the stand-in's) is as wanted. The caller asks for the stand-in.
+    fn baryon_block_after(parent: &Block, network: Network, with_work: bool) -> Block {
+        use neptune_consensus::block::test_helpers::invalid_empty_block;
+        use tasm_lib::twenty_first::bfe_array;
+        use tasm_lib::twenty_first::math::b_field_element::BFieldElement;
+
+        // A mock proof, which a transfer block can carry, unlike none.
+        let mut block = invalid_empty_block(parent, network);
+        block.set_proof(neptune_consensus::block::BlockProof::SingleProof(
+            neptune_consensus::transaction::validity::neptune_proof::Proof::valid_mock(),
+        ));
+        for nonce in 0u64..1_000_000 {
+            let mut pow = block.header().pow;
+            pow.nonce = Digest(bfe_array![0, 0, 0, 0, nonce]);
+            block.set_header_pow(pow);
+            if block.has_own_proof_of_work(network) == with_work {
+                return block;
+            }
+        }
+        panic!("no nonce gives the work wanted");
+    }
+
+    /// Baryon: a response whose ten sampled pairs are all `pair`, with this
+    /// tip and tip parent. Membership proofs and witnesses play no part in
+    /// the checks that use it.
+    fn response_with(
+        pair: (&Block, &Block),
+        tip_parent: &Block,
+        tip: &Block,
+    ) -> SyncChallengeResponse {
+        let transfer = |block: &Block| TransferBlock::try_from(block.clone()).unwrap();
+        let witness = BlockHeaderWithBlockHashWitness::new(
+            *tip.header(),
+            neptune_consensus::block::block_header::HeaderToBlockHashWitness::from(tip),
+        );
+        SyncChallengeResponse {
+            blocks: Box::new(std::array::from_fn(|_| {
+                (transfer(pair.0), transfer(pair.1))
+            })),
+            membership_proofs: std::array::from_fn(|_| MmrMembershipProof::new(vec![])),
+            tip_parent: transfer(tip_parent),
+            tip: transfer(tip),
+            pow_witnesses: Box::new(std::array::from_fn(|_| witness.clone())),
+        }
+    }
+
+    /// Baryon: where the proof of work is RandomX, the work of a response
+    /// covers the tip's parent and every sampled parent, as well as the tip
+    /// and the sampled children. (The genesis block, which carries no work and
+    /// cannot be sent, is exempt: see the next test.)
+    #[test]
+    fn on_randomx_networks_a_response_shows_the_work_of_every_parent() {
+        use neptune_consensus::block::randomx_pow;
+
+        randomx_pow::use_stand_in();
+        let network = Network::BaryonTestnetMock;
+        let genesis = Block::genesis(network);
+        let block_1 = baryon_block_after(&genesis, network, true);
+        let block_2 = baryon_block_after(&block_1, network, true);
+        let block_3 = baryon_block_after(&block_2, network, true);
+        let block_1_without_work = baryon_block_after(&genesis, network, false);
+        let block_2_without_work = baryon_block_after(&block_1, network, false);
+
+        assert!(response_with((&block_1, &block_2), &block_2, &block_3).shows_work(network));
+        assert!(
+            !response_with((&block_1_without_work, &block_2), &block_2, &block_3)
+                .shows_work(network)
+        );
+        assert!(
+            !response_with((&block_1, &block_2), &block_2_without_work, &block_3)
+                .shows_work(network)
+        );
+    }
+
+    /// Baryon: the plausibility check of a response's cumulative work runs
+    /// before anything has tied its heights together, on RandomX networks;
+    /// heights out of order make it say no, not panic.
+    #[test]
+    fn plausibility_of_the_work_refuses_heights_out_of_order() {
+        use neptune_consensus::block::randomx_pow;
+
+        randomx_pow::use_stand_in();
+        let network = Network::BaryonTestnetMock;
+        let genesis = Block::genesis(network);
+        let block_1 = baryon_block_after(&genesis, network, true);
+        let block_2 = baryon_block_after(&block_1, network, true);
+        let block_3 = baryon_block_after(&block_2, network, true);
+
+        let mut response = response_with((&block_1, &block_2), &block_2, &block_3);
+        response.blocks[0].0.header.height = 2u64.into();
+        assert!(!response.check_pow(network, BlockHeight::genesis()));
+    }
+
+    /// Baryon: where the proof of work is RandomX, a sampled block's parent
+    /// must show its own work, except the genesis block; elsewhere nothing is
+    /// asked of it.
+    #[test]
+    fn on_randomx_networks_a_sampled_parent_shows_its_own_work() {
+        use neptune_consensus::block::randomx_pow;
+        use neptune_consensus::block::test_helpers::invalid_empty_block;
+        use tasm_lib::twenty_first::bfe_array;
+        use tasm_lib::twenty_first::math::b_field_element::BFieldElement;
+
+        randomx_pow::use_stand_in();
+        let network = Network::BaryonTestnetMock;
+        let genesis = Block::genesis(network);
+        assert!(SyncChallengeResponse::parent_shows_work(network, &genesis));
+
+        let mut parent = invalid_empty_block(&genesis, network);
+        let (mut with_work, mut without_work) = (None, None);
+        for nonce in 0u64..1_000_000 {
+            let mut pow = parent.header().pow;
+            pow.nonce = Digest(bfe_array![0, 0, 0, 0, nonce]);
+            parent.set_header_pow(pow);
+            if parent.has_own_proof_of_work(network) {
+                with_work.get_or_insert_with(|| parent.clone());
+            } else {
+                without_work.get_or_insert_with(|| parent.clone());
+            }
+            if with_work.is_some() && without_work.is_some() {
+                break;
+            }
+        }
+        let with_work = with_work.expect("a nonce with work");
+        let without_work = without_work.expect("a nonce without work");
+
+        assert!(SyncChallengeResponse::parent_shows_work(
+            network, &with_work
+        ));
+        assert!(!SyncChallengeResponse::parent_shows_work(
+            network,
+            &without_work
+        ));
+        assert!(SyncChallengeResponse::parent_shows_work(
+            Network::Main,
+            &without_work
+        ));
     }
 
     /// Build a standing that was punished into the given value, `ago` in the

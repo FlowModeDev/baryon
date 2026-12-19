@@ -1,0 +1,3 @@
+# Added by the Baryon project, 2026: the Rust release this node is built and tested with.
+[toolchain]
+channel = "1.100.1"

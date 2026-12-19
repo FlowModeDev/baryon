@@ -1,3 +1,7 @@
+# Modified by the Baryon project, 2026: the dependency on
+# baryon-randomx, for the proof of work of the Baryon networks; homepage and
+# repository point at Baryon.
+
 [package]
 name = "neptune-consensus"
 description = "Consensus logic and proof abstractions for Neptune Cash."
@@ -7,8 +11,8 @@ version = "0.21.0"
 edition = "2021"
 license = "Apache-2.0"
 
-homepage = "https://neptune.cash/"
-repository = "https://github.com/Neptune-Crypto/neptune-core/"
+homepage = "https://github.com/FlowModeDev/baryon"
+repository = "https://github.com/FlowModeDev/baryon"
 
 [features]
 
@@ -46,6 +50,7 @@ test-helpers = [
 anyhow = { version = "1.0", features = ["backtrace"] }
 arbitrary = { version = "1.4.1", features = ["derive"], optional = true }
 async-trait = "0.1.83"
+baryon-randomx = { path = "../baryon-randomx" }
 bincode = "1.3"
 clap = { version = "4.5", features = ["derive"] }
 clienter = { version = "0.1.1", optional = true }

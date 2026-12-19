@@ -1,3 +1,7 @@
+// Modified by the Baryon project, 2026: the generation of a height
+// on a given network, whose offset is 0 on the Baryon networks
+// (docs/design/emission.md, section 1.4).
+
 use std::cmp::min;
 use std::cmp::Ordering;
 use std::fmt::Display;
@@ -19,6 +23,8 @@ use serde::Serialize;
 use tasm_lib::prelude::TasmObject;
 use tasm_lib::twenty_first::math::b_field_element::BFieldElement;
 use tasm_lib::twenty_first::math::bfield_codec::BFieldCodec;
+
+use crate::network::Network;
 
 /// The distance, in number of blocks, to the genesis block.
 ///
@@ -47,6 +53,17 @@ pub struct BlockHeight(BFieldElement);
 pub const BLOCKS_PER_GENERATION: u64 = 160815;
 pub const NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT: u64 = 21310;
 
+/// Baryon: the offset that the count of generations adds to a height on this
+/// network. Neptune's networks add the 21,310 blocks left from their 2025
+/// restart; the Baryon networks, which had no restart, add none.
+pub fn generation_offset(network: Network) -> u64 {
+    if network.is_baryon_family() {
+        0
+    } else {
+        NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT
+    }
+}
+
 impl BlockHeight {
     pub const MAX: u64 = BFieldElement::MAX;
 
@@ -58,7 +75,18 @@ impl BlockHeight {
         self.0.value()
     }
 
-    pub fn get_generation(&self) -> u64 {
+    /// Baryon: the generation of this height on this network; see
+    /// [`generation_offset`].
+    pub fn get_generation_on(&self, network: Network) -> u64 {
+        self.0.value().saturating_add(generation_offset(network)) / BLOCKS_PER_GENERATION
+    }
+
+    /// The generation of this height as Neptune counts it, with the offset
+    /// of 21,310 blocks left from its 2025 restart. Baryon: right for
+    /// Neptune's networks only; on any path that may serve a Baryon network
+    /// use [`Self::get_generation_on`]. Renamed from `get_generation` so
+    /// that every caller was reviewed (docs/design/emission.md, 1.4).
+    pub fn get_generation_upstream(&self) -> u64 {
         self.0
             .value()
             .saturating_add(NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT)

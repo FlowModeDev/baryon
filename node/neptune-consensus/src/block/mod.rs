@@ -1,3 +1,17 @@
+// Modified by the Baryon project, 2026: the genesis block of the
+// Baryon networks carries no premine and one output that nobody can open; added
+// the modules `randomx_pow` and `emission`; on the networks whose proof of work
+// is RandomX, the work checks are the RandomX rule, the block program is the
+// Baryon variant of `PredecessorIsValid`, and `validate_tip` refuses; the
+// fork-choice condition is a function of its own; the upstream generation count
+// is named `get_generation_upstream`; on the Baryon networks the fee must cover
+// the burn of the block's weight (rule 2.y), the coinbase may claim the subsidy
+// plus the release of the parent's emission pool, the pool after the block is
+// checked and kept within the cap (rule 2.z), and the guesser's reward, and so
+// the mutator set after a block, is the fee minus the burn
+// (docs/design/emission.md, 2.3 and 4.2); a claim's output is read in the
+// layout of the network's variant, which carries the parent's pool.
+
 pub mod block_appendix;
 pub mod block_body;
 pub mod block_header;
@@ -6,11 +20,13 @@ mod block_height_tests;
 pub mod block_kernel;
 pub mod block_transaction;
 pub mod block_validation_error;
+pub mod emission;
 pub mod guesser_receiver_data;
 pub mod mutator_set_update;
 pub mod pow;
 pub(crate) mod premine;
 pub mod proof_of_work_puzzle;
+pub mod randomx_pow;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_helpers;
 pub mod validity;
@@ -74,6 +90,7 @@ use validity::swbf_update::ClaimOutput;
 use super::transaction::transaction_kernel::TransactionKernelProxy;
 use super::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use crate::block::block_header::BlockHeaderField;
+use crate::block::block_header::BlockHeaderWithBlockHashWitness;
 use crate::block::block_header::BlockPow;
 use crate::block::block_kernel::BlockKernelField;
 use crate::block::block_transaction::BlockTransaction;
@@ -338,7 +355,7 @@ impl Block {
         let parent_digest = primitive_witness.predecessor_block.hash();
         let parent_mutator_set = primitive_witness
             .predecessor_block
-            .mutator_set_accumulator_after()?;
+            .mutator_set_accumulator_after(primitive_witness.network)?;
         let (appendix, proof) = {
             let block_proof_witness = BlockProofWitness::produce(primitive_witness, proven);
             let appendix = block_proof_witness.appendix();
@@ -380,7 +397,7 @@ impl Block {
         proof_job_options: TritonVmProofJobOptions,
     ) -> anyhow::Result<(Claim, Proof)> {
         let network = proof_job_options.job_settings.network;
-        let program = PredecessorIsValid::new();
+        let program = PredecessorIsValid::for_network(network);
         let claim = PredecessorIsValid::claim_about(predecessor, body.mast_hash(), network);
         let witness =
             PredecessorIsValidWitness::new(predecessor, body, prev_block_transaction_mutator_set);
@@ -437,7 +454,7 @@ impl Block {
         let network = proof_job_options.job_settings.network;
         let floor = ConsensusRuleSet::infer_from(network, height).min_swbf_padded_rows(network);
         let inputs = &body.transaction_kernel.inputs;
-        let mutator_set = predecessor.mutator_set_accumulator_after()?;
+        let mutator_set = predecessor.mutator_set_accumulator_after(network)?;
         let start = std::time::Instant::now();
         let prove = |claim, program, nondeterminism| {
             let proof = ProofBuilder::new()
@@ -675,10 +692,14 @@ impl Block {
     ///
     /// Includes the guesser-fee UTXOs which are not included by the
     /// `mutator_set_accumulator` field on the block body.
+    ///
+    /// Baryon: on the network of the chain that holds the block, whose burn
+    /// may reduce the guesser's UTXOs.
     pub fn mutator_set_accumulator_after(
         &self,
+        network: Network,
     ) -> Result<MutatorSetAccumulator, BlockValidationError> {
-        let guesser_fee_addition_records = self.guesser_fee_addition_records()?;
+        let guesser_fee_addition_records = self.guesser_fee_addition_records(network)?;
         let msa = self
             .body()
             .mutator_set_accumulator_after(guesser_fee_addition_records);
@@ -693,21 +714,14 @@ impl Block {
 
     /// The number of coins that can be printed into existence with the mining
     /// a block with this height.
-    pub fn block_subsidy(block_height: BlockHeight) -> NativeCurrencyAmount {
-        let mut reward: NativeCurrencyAmount = INITIAL_BLOCK_SUBSIDY;
-        let generation = block_height.get_generation();
-
-        for _ in 0..generation {
-            reward.div_two();
-
-            // Early return here is important bc of test-case generators with
-            // arbitrary block heights.
-            if reward.is_zero() {
-                return NativeCurrencyAmount::zero();
-            }
-        }
-
-        reward
+    ///
+    /// Baryon: on this network. The Baryon networks count generations without
+    /// the offset Neptune kept from its 2025 restart (docs/design/emission.md,
+    /// section 1.4); on Neptune's networks this is upstream's
+    /// subsidy. The program computes the same from the epoch table, which a
+    /// test compares for every network.
+    pub fn block_subsidy(network: Network, block_height: BlockHeight) -> NativeCurrencyAmount {
+        emission::scheduled_subsidy(network, block_height)
     }
 
     /// returns coinbase reward amount for this block.
@@ -740,15 +754,16 @@ impl Block {
     }
 
     pub fn genesis(network: Network) -> Self {
-        let premine_distribution = Self::premine_distribution();
+        let premine_distribution = Self::premine_distribution_for(network);
         let total_premine_amount = premine_distribution
             .iter()
             .map(|(_receiving_address, amount)| *amount)
             .sum();
 
         let mut genesis_tx_outputs = vec![];
-        for ((receiving_address, _amount), utxo) in
-            premine_distribution.iter().zip(Self::premine_utxos())
+        for ((receiving_address, _amount), utxo) in premine_distribution
+            .iter()
+            .zip(Self::premine_utxos_for(network))
         {
             let utxo_digest = Tip5::hash(&utxo);
             // generate randomness for mutator set commitment
@@ -763,6 +778,9 @@ impl Block {
             // Add pre-mine UTXO + commitment to coinbase transaction
             genesis_tx_outputs.push(addition_record)
         }
+
+        // Baryon: one output that nobody can open (see `genesis_marker_for`).
+        genesis_tx_outputs.extend(Self::genesis_marker_for(network));
 
         let mut genesis_mutator_set = MutatorSetAccumulator::default();
         for addition_record in &genesis_tx_outputs {
@@ -837,6 +855,13 @@ impl Block {
         now: Timestamp,
         network: Network,
     ) -> Result<ParentBlockInfo, BlockValidationError> {
+        // Baryon: where the proof of work is RandomX, a block's claim does not
+        // vouch for the work of its ancestors, which every node checks
+        // natively (docs/design/randomx.md, section 2 and D11).
+        if network.uses_randomx() {
+            return Err(BlockValidationError::TipWithoutAncestorsOnRandomX);
+        }
+
         let required_piv = PredecessorIsValid::required_claim(
             self.body().mast_hash(),
             self.header().height,
@@ -846,7 +871,7 @@ impl Block {
         let parent_info = self
             .appendix()
             .find(&required_piv)
-            .and_then(|claim| PredecessorIsValid::parse_output(&claim.output))
+            .and_then(|claim| PredecessorIsValid::for_network(network).parse_output(&claim.output))
             .ok_or(BlockValidationError::AppendixMissingClaim)?;
         self.validate_except_proof(&parent_info, parent_mutator_set, None, now, network)?;
 
@@ -874,11 +899,12 @@ impl Block {
             return Err(BlockValidationError::BlockHeight);
         }
 
-        let parent_mutator_set = previous_block.mutator_set_accumulator_after()?;
-        let parent_info = PredecessorIsValid::new().parent_block_info(
+        let parent_mutator_set = previous_block.mutator_set_accumulator_after(network)?;
+        let parent_info = PredecessorIsValid::for_network(network).parent_block_info(
             previous_block,
             &ConsensusRuleSet::epoch_table(network),
             Block::genesis_digest(network),
+            network,
         );
         self.validate_except_proof(
             &parent_info,
@@ -1118,6 +1144,36 @@ impl Block {
             }
         }
 
+        // 2.z) Baryon: the emission pool (docs/design/emission.md, 4.2). The
+        // coinbase may claim the subsidy plus the parent pool's release, and
+        // the pool after the block is the parent's plus the subsidy and the
+        // burn, minus the coinbase, within the cap; checked in this order.
+        if network.is_baryon_family() {
+            let parent_pool = parent
+                .emission_pool
+                .ok_or(BlockValidationError::BadEmissionPoolEncodingOfParent)?;
+            let pool = self
+                .header()
+                .pow
+                .emission_pool()
+                .map_err(|_| BlockValidationError::BadEmissionPoolEncoding)?;
+            let kernel = &self.body().transaction_kernel;
+            let coinbase = kernel.coinbase.unwrap_or_default();
+            if coinbase > emission::max_coinbase(network, new_height, parent_pool) {
+                return Err(BlockValidationError::CoinbaseTooBig);
+            }
+            let burn = emission::block_burn(kernel).ok_or(BlockValidationError::BurnNotCovered)?;
+            let subsidy = Self::block_subsidy(network, new_height);
+            let expected = emission::next_pool(parent_pool, subsidy, burn, coinbase)
+                .ok_or(BlockValidationError::EmissionPoolMismatch)?;
+            if pool != expected {
+                return Err(BlockValidationError::EmissionPoolMismatch);
+            }
+            if pool.to_nau() > emission::BARYON_EMISSION_CAP_NAU {
+                return Err(BlockValidationError::EmissionPoolAboveCap);
+            }
+        }
+
         Ok(())
     }
 
@@ -1201,7 +1257,18 @@ impl Block {
             return Err(BlockValidationError::TransactionTimestamp);
         }
 
-        let block_subsidy = Self::block_subsidy(height);
+        // Baryon: a coinbase may also claim the parent pool's release, which
+        // needs the parent; without it, the strongest bound is the subsidy
+        // plus the release of a pool at the cap (docs/design/emission.md,
+        // 4.2). 2.z checks the exact one.
+        let block_subsidy = if network.is_baryon_family() {
+            NativeCurrencyAmount::from_nau(
+                Self::block_subsidy(network, height).to_nau()
+                    + (emission::BARYON_EMISSION_CAP_NAU >> emission::POOL_RELEASE_SHIFT),
+            )
+        } else {
+            Self::block_subsidy(network, height)
+        };
         if let Some(coinbase) = self.kernel.body.transaction_kernel.coinbase {
             // 2.g)
             if coinbase > block_subsidy {
@@ -1217,6 +1284,22 @@ impl Block {
         // 2.i)
         if self.kernel.body.transaction_kernel.fee.is_negative() {
             return Err(BlockValidationError::NegativeFee);
+        }
+
+        // 2.y) Baryon: the fee covers the burn of the transaction's weight
+        // (docs/design/emission.md, 2.3). Who in the block pays it is not a
+        // rule; that its total is paid is.
+        if network.is_baryon_family() {
+            let kernel = &self.kernel.body.transaction_kernel;
+            let covered = emission::block_burn(kernel).is_some_and(|burn| kernel.fee >= burn);
+            if !covered {
+                return Err(BlockValidationError::BurnNotCovered);
+            }
+
+            // 2.z), the part that needs no parent: the pool decodes.
+            if self.header().pow.emission_pool().is_err() {
+                return Err(BlockValidationError::BadEmissionPoolEncoding);
+            }
         }
 
         // 2.k)
@@ -1385,7 +1468,26 @@ impl Block {
     /// required target. Depending on the consensus rule set that applies, this
     /// may be either the parent block's difficulty, or the block's own
     /// difficulty. Returns true if the target is met.
+    ///
+    /// Baryon: on networks whose proof of work is RandomX, this is
+    /// [`BlockHeaderWithBlockHashWitness::validate_against_parent`]: the
+    /// height, difficulty and cumulative work that the parent fixes, then the
+    /// work. [`Self::has_proof_of_work_against`] and
+    /// [`Self::has_own_proof_of_work`] judge the work alone there, so they are
+    /// no stand-in for this one on a path a peer can reach.
     pub fn has_proof_of_work(&self, network: Network, previous_block_header: &BlockHeader) -> bool {
+        // Baryon: the RandomX key follows from the height, so the height must
+        // follow from the parent's (docs/design/randomx.md, D3 and D6). The
+        // rules on height, difficulty and cumulative work that the parent
+        // fixes are checked before RandomX, so that a header that breaks them
+        // costs no cache build.
+        if network.uses_randomx() {
+            let with_witness = BlockHeaderWithBlockHashWitness::new(*self.header(), self.into());
+            return with_witness
+                .validate_against_parent(previous_block_header, network)
+                .is_ok();
+        }
+
         self.has_proof_of_work_against(
             network,
             previous_block_header.timestamp,
@@ -1395,12 +1497,22 @@ impl Block {
 
     /// Like [`Self::has_proof_of_work`], given the parent's timestamp and
     /// difficulty, all it reads of the parent's header.
+    ///
+    /// Baryon: on networks whose proof of work is RandomX it judges the work
+    /// alone, unlike [`Self::has_proof_of_work`], which reads more of the
+    /// parent's header there.
     pub fn has_proof_of_work_against(
         &self,
         network: Network,
         parent_timestamp: Timestamp,
         parent_difficulty: Difficulty,
     ) -> bool {
+        // Baryon: where the proof of work is RandomX, its rule is the whole
+        // check, with no exemption (docs/design/randomx.md, D4 and D6).
+        if network.uses_randomx() {
+            return randomx_pow::block_has_work(network, self.header(), self.hash());
+        }
+
         // enforce network difficulty-reset-interval if present. Note that *no*
         // pow checks are enforced in this case, not even Merkle authentication
         // path checks. Consequently, very little memory is required to produce
@@ -1432,6 +1544,8 @@ impl Block {
     /// If the block follows a rule set where it dictates its own threshold,
     /// this is equivalent to [`Self::has_proof_of_work`]. This is true for all
     /// blocks since the activation of [`ConsensusRuleSet::HardforkBeta`].
+    /// Baryon: not on networks whose proof of work is RandomX, where
+    /// [`Self::has_proof_of_work`] also checks the header against the parent.
     ///
     /// Always returns true when the parents dictates the threshold, or on
     /// networks with non-standard proof-of-work rules.
@@ -1439,6 +1553,11 @@ impl Block {
     /// Does *not* guarantee that the block's header contains the right
     /// difficulty.
     pub fn has_own_proof_of_work(&self, network: Network) -> bool {
+        // Baryon: as in `has_proof_of_work_against`.
+        if network.uses_randomx() {
+            return randomx_pow::block_has_work(network, self.header(), self.hash());
+        }
+
         let consensus_rule_set = ConsensusRuleSet::infer_from(network, self.header().height);
         if consensus_rule_set.use_parent_difficulty()
             || network.difficulty_reset_interval().is_some()
@@ -1555,17 +1674,31 @@ impl Block {
     /// accumulated proof-of-work.
     pub fn fork_choice_rule<'a>(current_tip: &'a Self, incoming_block: &'a Self) -> &'a Self {
         let (current, incoming) = (current_tip.header(), incoming_block.header());
-
-        // At equal height, the first-seen block is preferred. Otherwise, prefer
-        // the one with most cumulative proof of work. Preferring the first seen
-        // at equal heights disincentivizes selfish mining.
-        let incoming_wins = current.height != incoming.height
-            && incoming.cumulative_proof_of_work > current.cumulative_proof_of_work;
+        let incoming_wins = Self::incoming_wins_fork_choice(
+            (current.height, current.cumulative_proof_of_work),
+            (incoming.height, incoming.cumulative_proof_of_work),
+        );
         if incoming_wins {
             incoming_block
         } else {
             current_tip
         }
+    }
+
+    /// The condition of [`Self::fork_choice_rule`], on the height and the
+    /// cumulative proof of work of the current tip and of an incoming block,
+    /// which is all it reads.
+    ///
+    /// Baryon: split out so that the peer loop can drop, before checking it,
+    /// a block that cannot become the tip, with the very rule that decides.
+    pub fn incoming_wins_fork_choice(
+        (current_height, current_work): (BlockHeight, ProofOfWork),
+        (incoming_height, incoming_work): (BlockHeight, ProofOfWork),
+    ) -> bool {
+        // At equal height, the first-seen block is preferred. Otherwise, prefer
+        // the one with most cumulative proof of work. Preferring the first seen
+        // at equal heights disincentivizes selfish mining.
+        current_height != incoming_height && incoming_work > current_work
     }
 
     /// Size in number of BFieldElements of the block
@@ -1581,13 +1714,50 @@ impl Block {
     /// subsidy.  Notice that this number can exceed 1 because of transaction
     /// fees.
     ///
+    /// Baryon: on the Baryon networks the reward is the fee minus the burn,
+    /// and it is set against all that the coinbase may claim, the subsidy
+    /// plus the release of the parent's pool (docs/design/emission.md, 5.1).
+    /// The parent's pool follows from this block's, `P - H - B + C`, which
+    /// the block's validation has checked. When the coinbase may claim
+    /// nothing, any reward is the whole of it: infinite, or zero if there is
+    /// none.
+    ///
     /// May not be used in any consensus-related setting, as precision is lost
     /// because of the use of floats.
-    pub fn relative_guesser_reward(&self) -> Result<f64, BlockValidationError> {
-        let guesser_reward = self.body().total_guesser_reward()?;
-        let block_subsidy = Self::block_subsidy(self.header().height);
+    pub fn relative_guesser_reward(&self, network: Network) -> Result<f64, BlockValidationError> {
+        let guesser_reward = self.body().total_guesser_reward(network)?;
+        let height = self.header().height;
+        let block_subsidy = Self::block_subsidy(network, height);
+        if !network.is_baryon_family() {
+            return Ok(guesser_reward.to_nau_f64() / block_subsidy.to_nau_f64());
+        }
 
-        Ok(guesser_reward.to_nau_f64() / block_subsidy.to_nau_f64())
+        let kernel = &self.body().transaction_kernel;
+        let pool = self
+            .header()
+            .pow
+            .emission_pool()
+            .map_err(|_| BlockValidationError::BadEmissionPoolEncoding)?;
+        let burn = emission::block_burn(kernel).ok_or(BlockValidationError::BurnNotCovered)?;
+        let coinbase = kernel.coinbase.unwrap_or_default();
+        let parent_pool = pool
+            .to_nau()
+            .checked_sub(block_subsidy.to_nau())
+            .and_then(|nau| nau.checked_sub(burn.to_nau()))
+            .and_then(|nau| nau.checked_add(coinbase.to_nau()))
+            .filter(|nau| *nau >= 0)
+            .ok_or(BlockValidationError::EmissionPoolMismatch)?;
+        let claimable =
+            emission::max_coinbase(network, height, NativeCurrencyAmount::from_nau(parent_pool));
+        if claimable.is_zero() {
+            return Ok(if guesser_reward.is_zero() {
+                0.0
+            } else {
+                f64::INFINITY
+            });
+        }
+
+        Ok(guesser_reward.to_nau_f64() / claimable.to_nau_f64())
     }
 
     /// Compute the addition records that correspond to the UTXOs generated for
@@ -1596,16 +1766,21 @@ impl Block {
     /// The genesis block does not have this addition record.
     pub fn guesser_fee_addition_records(
         &self,
+        network: Network,
     ) -> Result<Vec<AdditionRecord>, BlockValidationError> {
         let block_hash = self.hash();
-        self.kernel.guesser_fee_addition_records(block_hash)
+        self.kernel
+            .guesser_fee_addition_records(block_hash, network)
     }
 
     /// Return all addition records (transaction outputs) in this block,
     /// including guesser rewards.
-    pub fn all_addition_records(&self) -> Result<Vec<AdditionRecord>, BlockValidationError> {
+    pub fn all_addition_records(
+        &self,
+        network: Network,
+    ) -> Result<Vec<AdditionRecord>, BlockValidationError> {
         let block_hash = self.hash();
-        self.kernel.all_addition_records(block_hash)
+        self.kernel.all_addition_records(block_hash, network)
     }
 
     /// Return the mutator set update corresponding to this block, which sends
@@ -1804,6 +1979,12 @@ mod test_support {
     use crate::transaction::transaction_kernel::TransactionKernelModifier;
 
     impl Block {
+        /// Baryon: set the emission pool in the header's PoW field.
+        pub fn set_header_emission_pool(&mut self, pool: NativeCurrencyAmount) {
+            self.kernel.header.pow.set_emission_pool(pool);
+            self.unset_digest();
+        }
+
         /// Return all absolute index sets (transaction inputs) in this block.
         pub fn all_absolute_index_sets(&self) -> Vec<AbsoluteIndexSet> {
             self.body()
@@ -1814,8 +1995,8 @@ mod test_support {
                 .collect()
         }
 
-        pub fn fix_mutator_set_fields(&mut self, prev_block: &Block) {
-            let mut msa = prev_block.mutator_set_accumulator_after().unwrap();
+        pub fn fix_mutator_set_fields(&mut self, prev_block: &Block, network: Network) {
+            let mut msa = prev_block.mutator_set_accumulator_after(network).unwrap();
 
             let new_kernel = TransactionKernelModifier::default()
                 .mutator_set_hash(msa.hash())
@@ -1961,7 +2142,9 @@ mod test_support {
                 "Don't use high difficulty in test. Got: {difficulty}"
             );
 
-            let puzzle = ProofOfWorkPuzzle::new(self.clone(), difficulty);
+            // Upstream's Tip5 puzzle: its guesser reward plays no part in
+            // solving it, so the network named for that reward is moot.
+            let puzzle = ProofOfWorkPuzzle::new(self.clone(), difficulty, Network::Main);
             let valid_pow = puzzle.solve(consensus_rule_set);
 
             self.set_header_pow(valid_pow);
@@ -2074,11 +2257,12 @@ pub(crate) mod tests {
             now: Timestamp,
             network: Network,
         ) -> Result<(), BlockValidationError> {
-            let parent_mutator_set = previous_block.mutator_set_accumulator_after()?;
-            let parent_info = PredecessorIsValid::new().parent_block_info(
+            let parent_mutator_set = previous_block.mutator_set_accumulator_after(network)?;
+            let parent_info = PredecessorIsValid::for_network(network).parent_block_info(
                 previous_block,
                 &ConsensusRuleSet::epoch_table(network),
                 Block::genesis_digest(network),
+                network,
             );
             self.validate_except_proof(
                 &parent_info,
@@ -2190,7 +2374,7 @@ pub(crate) mod tests {
             let genesis = Block::genesis(network);
             let block1 = invalid_empty_block(&genesis, network);
             let height = block1.header().height;
-            let mutator_set = genesis.mutator_set_accumulator_after().unwrap();
+            let mutator_set = genesis.mutator_set_accumulator_after(network).unwrap();
             let sample_claim = KnowsMutatorSet::claim(
                 genesis.hash(),
                 &mutator_set,
@@ -2250,7 +2434,7 @@ pub(crate) mod tests {
         // membership proofs must know.
         let mut after_parent = mutator_set;
         let mut spends = spends;
-        for addition_record in parent.guesser_fee_addition_records().unwrap() {
+        for addition_record in parent.guesser_fee_addition_records(network).unwrap() {
             let items = spends.iter().map(|(item, _)| *item).collect_vec();
             MsMembershipProof::batch_update_from_addition(
                 &mut spends
@@ -2265,7 +2449,10 @@ pub(crate) mod tests {
             after_parent.add(&addition_record);
         }
         assert_eq!(
-            parent.mutator_set_accumulator_after().unwrap().hash(),
+            parent
+                .mutator_set_accumulator_after(network)
+                .unwrap()
+                .hash(),
             after_parent.hash()
         );
         let inputs = spends
@@ -2361,7 +2548,7 @@ pub(crate) mod tests {
             let now = block.header().timestamp;
             let height = block.header().height;
             let rule_set = ConsensusRuleSet::infer_from(network, height);
-            let mutator_set = parent.mutator_set_accumulator_after().unwrap();
+            let mutator_set = parent.mutator_set_accumulator_after(network).unwrap();
             let transaction_claim = BlockAppendix::transaction_validity_claim(
                 block.body().transaction_kernel.mast_hash(),
                 rule_set,
@@ -2413,7 +2600,7 @@ pub(crate) mod tests {
         let height = block1.header().height;
         let floor = ConsensusRuleSet::infer_from(network, height).min_swbf_padded_rows(network);
         assert!(floor > 0);
-        let mutator_set = genesis.mutator_set_accumulator_after().unwrap();
+        let mutator_set = genesis.mutator_set_accumulator_after(network).unwrap();
         let inputs = &block1.body().transaction_kernel.inputs;
         let after_removals = SwbfiPeaksAfterRemovals::try_apply_removals(inputs, &mutator_set);
         let required = BlockAppendix::consensus_claims(
@@ -2508,7 +2695,7 @@ pub(crate) mod tests {
         );
         let height = block1.header().height;
         let floor = ConsensusRuleSet::infer_from(network, height).min_swbf_padded_rows(network);
-        let mutator_set = genesis.mutator_set_accumulator_after().unwrap();
+        let mutator_set = genesis.mutator_set_accumulator_after(network).unwrap();
         let required = BlockAppendix::consensus_claims(
             block1.body(),
             height,
@@ -3068,51 +3255,54 @@ pub(crate) mod tests {
         // block subsidy of the initial block subsidy. The first block to have a
         // quarter of the initial block subsidy should be of height 300320 =
         // `2 * BLOCKS_PER_GENERATION - NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT`.
-        assert_eq!(INITIAL_BLOCK_SUBSIDY, Block::block_subsidy(bfe!(2).into()));
         assert_eq!(
             INITIAL_BLOCK_SUBSIDY,
-            Block::block_subsidy(bfe!(100_000).into())
+            Block::block_subsidy(Network::Main, bfe!(2).into())
         );
         assert_eq!(
             INITIAL_BLOCK_SUBSIDY,
-            Block::block_subsidy(bfe!(130_000).into())
+            Block::block_subsidy(Network::Main, bfe!(100_000).into())
         );
         assert_eq!(
             INITIAL_BLOCK_SUBSIDY,
-            Block::block_subsidy(bfe!(139_503).into())
+            Block::block_subsidy(Network::Main, bfe!(130_000).into())
         );
         assert_eq!(
             INITIAL_BLOCK_SUBSIDY,
-            Block::block_subsidy(bfe!(139_504).into())
+            Block::block_subsidy(Network::Main, bfe!(139_503).into())
+        );
+        assert_eq!(
+            INITIAL_BLOCK_SUBSIDY,
+            Block::block_subsidy(Network::Main, bfe!(139_504).into())
         );
         assert_eq!(
             INITIAL_BLOCK_SUBSIDY.half(),
-            Block::block_subsidy(bfe!(139_505).into())
+            Block::block_subsidy(Network::Main, bfe!(139_505).into())
         );
         assert_eq!(
             INITIAL_BLOCK_SUBSIDY.half(),
-            Block::block_subsidy(bfe!(139_506).into())
+            Block::block_subsidy(Network::Main, bfe!(139_506).into())
         );
         assert_eq!(
             INITIAL_BLOCK_SUBSIDY.half(),
-            Block::block_subsidy(bfe!(300_319).into())
+            Block::block_subsidy(Network::Main, bfe!(300_319).into())
         );
         assert_eq!(
             INITIAL_BLOCK_SUBSIDY.half().half(),
-            Block::block_subsidy(bfe!(300_320).into())
+            Block::block_subsidy(Network::Main, bfe!(300_320).into())
         );
         assert_eq!(
             INITIAL_BLOCK_SUBSIDY.half().half(),
-            Block::block_subsidy(bfe!(300_321).into())
+            Block::block_subsidy(Network::Main, bfe!(300_321).into())
         );
     }
 
     proptest::proptest! {
         #[test]
         fn block_subsidy_calculation_terminates(height_arb in arb::<BFieldElement>()) {
-            Block::block_subsidy(BFieldElement::MAX.into());
+            Block::block_subsidy(Network::Main, BFieldElement::MAX.into());
 
-            Block::block_subsidy(height_arb.into());
+            Block::block_subsidy(Network::Main, height_arb.into());
         }
     }
 
@@ -3121,7 +3311,7 @@ pub(crate) mod tests {
         let block_height_generation_0 = 199u64.into();
         assert_eq!(
             NativeCurrencyAmount::coins(128),
-            Block::block_subsidy(block_height_generation_0)
+            Block::block_subsidy(Network::Main, block_height_generation_0)
         );
     }
 
@@ -3281,12 +3471,12 @@ pub(crate) mod tests {
 
             // For all blocks until and including now (but skipping the genesis)
             // block, add the block subsidy.
-            let mut last_generation = BlockHeight::genesis().get_generation();
+            let mut last_generation = BlockHeight::genesis().get_generation_upstream();
             for height in 1_u64..=current_height.into() {
-                if BlockHeight::from(height).get_generation() != last_generation {
-                    last_generation = BlockHeight::from(height).get_generation();
+                if BlockHeight::from(height).get_generation_upstream() != last_generation {
+                    last_generation = BlockHeight::from(height).get_generation_upstream();
                 }
-                total += Block::block_subsidy(height.into());
+                total += Block::block_subsidy(Network::Main, height.into());
             }
 
             total
@@ -3345,5 +3535,289 @@ pub(crate) mod tests {
                 (total_mined + premine_max_size + claims_pool).display_n_decimals(20)
             );
         }
+    }
+
+    /// A Baryon block, child of genesis, whose transaction carries one
+    /// announcement of 2,000 words and this fee: heavy enough to burn.
+    fn heavy_block(network: Network, fee: NativeCurrencyAmount) -> Block {
+        use crate::transaction::announcement::Announcement;
+        use crate::transaction::transaction_kernel::TransactionKernelModifier;
+
+        let genesis = Block::genesis(network);
+        let block = invalid_empty_block(&genesis, network);
+        let kernel = TransactionKernelModifier::default()
+            .announcements(vec![Announcement::new(vec![bfe!(1); 2_000])])
+            .fee(fee)
+            .modify(block.body().transaction_kernel.clone());
+        let body = BlockBody::new(
+            kernel,
+            block.body().mutator_set_accumulator.clone(),
+            block.body().lock_free_mmr_accumulator.clone(),
+            block.body().block_mmr_accumulator.clone(),
+        );
+        Block::new(
+            *block.header(),
+            body,
+            block.appendix().clone(),
+            BlockProof::Invalid,
+        )
+    }
+
+    fn burn_of_heavy_block(network: Network) -> NativeCurrencyAmount {
+        let block = heavy_block(network, NativeCurrencyAmount::zero());
+        emission::block_burn(&block.body().transaction_kernel).unwrap()
+    }
+
+    /// Baryon (2.y): a fee one nau below the burn of the block's weight
+    /// fails, and the block has no guesser reward; a fee equal to the burn
+    /// passes every rule without a parent, and leaves the guesser nothing.
+    /// On an upstream network there is no burn.
+    #[test]
+    fn baryon_block_must_cover_its_burn_2y() {
+        let network = Network::Baryon;
+        let burn = burn_of_heavy_block(network);
+        assert!(burn > NativeCurrencyAmount::zero());
+
+        let short = heavy_block(network, NativeCurrencyAmount::from_nau(burn.to_nau() - 1));
+        let now = short.header().timestamp;
+        assert_eq!(
+            Err(BlockValidationError::BurnNotCovered),
+            short.solo_validate_without_proof(now, network)
+        );
+        assert_eq!(
+            Err(BlockValidationError::BurnNotCovered),
+            short.body().total_guesser_reward(network)
+        );
+
+        let paid = heavy_block(network, burn);
+        assert_eq!(Ok(()), paid.solo_validate_without_proof(now, network));
+        assert_eq!(
+            Ok(NativeCurrencyAmount::zero()),
+            paid.body().total_guesser_reward(network)
+        );
+
+        let upstream = heavy_block(Network::Main, NativeCurrencyAmount::zero());
+        let upstream_now = upstream.header().timestamp;
+        assert_ne!(
+            Err(BlockValidationError::BurnNotCovered),
+            upstream.solo_validate_without_proof(upstream_now, Network::Main)
+        );
+        assert_eq!(
+            Ok(NativeCurrencyAmount::zero()),
+            upstream.body().total_guesser_reward(Network::Main)
+        );
+    }
+
+    /// Baryon (docs/design/emission.md, 2.3 and 6.3): the guesser's UTXOs
+    /// total the fee minus the burn, and so do the addition records that the
+    /// mutator set after the block takes in; upstream's reckoning, the whole
+    /// fee, would give another mutator set.
+    #[test]
+    fn baryon_guesser_reward_in_the_mutator_set_is_fee_minus_burn() {
+        let network = Network::Baryon;
+        let burn = burn_of_heavy_block(network);
+        let reward = NativeCurrencyAmount::coins(3);
+        let fee = NativeCurrencyAmount::from_nau(burn.to_nau() + reward.to_nau());
+        let block = heavy_block(network, fee);
+        assert_eq!(Ok(reward), block.body().total_guesser_reward(network));
+
+        let utxos = block.kernel.guesser_fee_utxos(network).unwrap();
+        let total: i128 = utxos
+            .iter()
+            .map(|utxo| utxo.get_native_currency_amount().to_nau())
+            .sum();
+        assert_eq!(reward.to_nau(), total);
+
+        let records = block.guesser_fee_addition_records(network).unwrap();
+        assert_eq!(
+            block
+                .kernel
+                .guesser_fee_addition_records_for_reward(block.hash(), reward),
+            records
+        );
+        assert_ne!(
+            block
+                .kernel
+                .guesser_fee_addition_records_for_reward(block.hash(), fee),
+            records
+        );
+
+        let mut expected = block.body().transaction_kernel.outputs.clone();
+        expected.extend(records);
+        assert_eq!(Ok(expected), block.all_addition_records(network));
+        assert_ne!(
+            block.mutator_set_accumulator_after(network).unwrap(),
+            block.mutator_set_accumulator_after(Network::Main).unwrap()
+        );
+    }
+
+    /// A block on `parent` whose transaction has this coinbase, with the
+    /// header and the appendix that a composer would give it and no proof:
+    /// `validate` ends on 1.c (`ProofQuality`) unless a native rule refuses
+    /// it first.
+    fn child_with_coinbase(
+        parent: &Block,
+        coinbase: Option<NativeCurrencyAmount>,
+        network: Network,
+    ) -> Block {
+        use crate::block::block_transaction::BlockTransaction;
+        use crate::block::validity::block_primitive_witness::BlockPrimitiveWitness;
+        use crate::block::validity::block_proof_witness::BlockProofWitness;
+        use crate::transaction::test_helpers::make_mock_transaction_with_mutator_set_hash_and_timestamp;
+        use crate::transaction::transaction_kernel::TransactionKernelModifier;
+
+        let timestamp = parent.header().timestamp + Timestamp::hours(1);
+        let mut tx = make_mock_transaction_with_mutator_set_hash_and_timestamp(
+            vec![],
+            vec![],
+            parent
+                .mutator_set_accumulator_after(network)
+                .unwrap()
+                .hash(),
+            timestamp,
+        );
+        tx.kernel = TransactionKernelModifier::default()
+            .coinbase(coinbase)
+            .modify(tx.kernel);
+        let witness =
+            BlockPrimitiveWitness::new(parent.clone(), BlockTransaction::upgrade(tx), network);
+        let body = witness.body().to_owned();
+        let header = witness.header(timestamp, network.target_block_interval());
+        let appendix = BlockProofWitness::produce(witness, vec![]).appendix();
+        Block::new(header, body, appendix, BlockProof::Invalid)
+    }
+
+    /// Overwrites the four words of the pool in a block's PoW field with
+    /// a limb that is not a u32, leaving the lustration word before them.
+    fn spoil_emission_pool(block: &mut Block) {
+        use crate::block::pow::POW_MEMORY_TREE_HEIGHT;
+
+        let mut pow = block.header().pow;
+        let [e0, _, _, _, _] = pow.path_a[POW_MEMORY_TREE_HEIGHT - 1].values();
+        pow.path_a[POW_MEMORY_TREE_HEIGHT - 1] =
+            Digest::new([e0, bfe!(1_u64 << 32), bfe!(0), bfe!(0), bfe!(0)]);
+        block.set_header_pow(pow);
+    }
+
+    async fn verdict(block: &Block, parent: &Block) -> Result<(), BlockValidationError> {
+        block
+            .validate(parent, block.header().timestamp, Network::Baryon)
+            .await
+    }
+
+    /// Baryon (2.z, docs/design/emission.md, 4.2 and 6.3): the coinbase may
+    /// claim the subsidy plus the release of the parent's pool and not one
+    /// nau more; the pool after the block is exactly the parent's plus the
+    /// subsidy and the burn minus the coinbase; it may not exceed the cap;
+    /// and both pools must decode. Without a parent, the coinbase bound is
+    /// the subsidy plus the release of a pool at the cap.
+    #[apply(shared_tokio_runtime)]
+    async fn baryon_pool_rules_2z() {
+        let network = Network::Baryon;
+        let genesis = Block::genesis(network);
+        let nau = NativeCurrencyAmount::from_nau;
+
+        let mut parent = invalid_empty_block(&genesis, network);
+        let parent_pool = NativeCurrencyAmount::coins(10);
+        parent.set_header_emission_pool(parent_pool);
+        let height = parent.header().height.next();
+        let subsidy = Block::block_subsidy(network, height);
+        let bound = subsidy.to_nau() + emission::pool_release(parent_pool).to_nau();
+        assert!(emission::pool_release(parent_pool) > NativeCurrencyAmount::zero());
+
+        // The full claim passes every native rule.
+        let full = child_with_coinbase(&parent, Some(nau(bound)), network);
+        let expected_pool = emission::next_pool(
+            parent_pool,
+            subsidy,
+            NativeCurrencyAmount::zero(),
+            nau(bound),
+        )
+        .unwrap();
+        assert_eq!(Ok(expected_pool), full.header().pow.emission_pool());
+        assert_eq!(
+            Err(BlockValidationError::ProofQuality),
+            verdict(&full, &parent).await
+        );
+
+        // One nau more is too big.
+        let greedy = child_with_coinbase(&parent, Some(nau(bound + 1)), network);
+        assert_eq!(
+            Err(BlockValidationError::CoinbaseTooBig),
+            verdict(&greedy, &parent).await
+        );
+
+        // A pool one nau off, either way.
+        for off_by in [1, -1] {
+            let mut wrong = full.clone();
+            wrong.set_header_emission_pool(nau(expected_pool.to_nau() + off_by));
+            assert_eq!(
+                Err(BlockValidationError::EmissionPoolMismatch),
+                verdict(&wrong, &parent).await,
+                "off by {off_by}"
+            );
+        }
+
+        // A pool that does not decode, in the block or in its parent.
+        let mut spoiled = full.clone();
+        spoil_emission_pool(&mut spoiled);
+        assert_eq!(
+            Err(BlockValidationError::BadEmissionPoolEncoding),
+            verdict(&spoiled, &parent).await
+        );
+        let mut spoiled_parent = parent.clone();
+        spoil_emission_pool(&mut spoiled_parent);
+        let orphan = child_with_coinbase(&spoiled_parent, Some(nau(bound)), network);
+        assert_eq!(
+            Err(BlockValidationError::BadEmissionPoolEncodingOfParent),
+            verdict(&orphan, &spoiled_parent).await
+        );
+
+        // A parent pool at the cap: the bound without a parent is reached,
+        // and a block that claims less than its subsidy overfills the pool.
+        let cap = nau(emission::BARYON_EMISSION_CAP_NAU);
+        let mut full_parent = parent.clone();
+        full_parent.set_header_emission_pool(cap);
+        let largest =
+            subsidy.to_nau() + (emission::BARYON_EMISSION_CAP_NAU >> emission::POOL_RELEASE_SHIFT);
+        let at_cap = child_with_coinbase(&full_parent, Some(nau(largest)), network);
+        assert_eq!(
+            Err(BlockValidationError::ProofQuality),
+            verdict(&at_cap, &full_parent).await
+        );
+        let beyond = child_with_coinbase(&full_parent, Some(nau(largest + 1)), network);
+        assert_eq!(
+            Err(BlockValidationError::CoinbaseTooBig),
+            beyond.solo_validate_without_proof(beyond.header().timestamp, network)
+        );
+        let frugal = child_with_coinbase(&full_parent, None, network);
+        assert_eq!(
+            Ok(nau(emission::BARYON_EMISSION_CAP_NAU + subsidy.to_nau())),
+            frugal.header().pow.emission_pool()
+        );
+        assert_eq!(
+            Err(BlockValidationError::EmissionPoolAboveCap),
+            verdict(&frugal, &full_parent).await
+        );
+    }
+
+    /// Baryon (docs/design/emission.md, 5.1): the guesser's share is set
+    /// against all that the coinbase may claim, the subsidy plus the release
+    /// of the parent's pool, which the block's own pool gives back.
+    #[test]
+    fn baryon_relative_guesser_reward_counts_the_release() {
+        let network = Network::Baryon;
+        let genesis = Block::genesis(network);
+        let mut parent = invalid_empty_block(&genesis, network);
+        let parent_pool = NativeCurrencyAmount::coins(1_000_000);
+        parent.set_header_emission_pool(parent_pool);
+        let height = parent.header().height.next();
+        let claimable = emission::max_coinbase(network, height, parent_pool);
+        assert!(claimable > Block::block_subsidy(network, height));
+
+        let block = child_with_coinbase(&parent, Some(claimable), network);
+        let reward = block.body().total_guesser_reward(network).unwrap();
+        let expected = reward.to_nau_f64() / claimable.to_nau_f64();
+        assert_eq!(Ok(expected), block.relative_guesser_reward(network));
     }
 }

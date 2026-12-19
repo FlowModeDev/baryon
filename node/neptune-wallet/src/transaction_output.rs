@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: a test that an on-chain
+// notification fits the bound of the burn (docs/design/emission.md, 2.1).
+
 //! provides an interface to transaction outputs and associated types
 
 use std::ops::Deref;
@@ -755,5 +758,40 @@ mod tests {
                 .utxo()
                 .release_date()
         );
+    }
+
+    /// Baryon (docs/design/emission.md, 2.1): one on-chain notification adds
+    /// at most `emission::NOTIFICATION_WORDS_BOUND` words to the encoded
+    /// announcements of a kernel, for every key type, at any amount. The fee
+    /// gobbler's bound and the consolidation's fee rest on it.
+    #[test]
+    fn an_onchain_notification_fits_its_burn_bound() {
+        use neptune_consensus::block::emission;
+        use strum::IntoEnumIterator;
+        use tasm_lib::twenty_first::math::bfield_codec::BFieldCodec;
+
+        use crate::address::KeyType;
+        use crate::address::SpendingKey;
+
+        let empty = Vec::<Announcement>::new().encode().len();
+        for key_type in KeyType::iter() {
+            for amount in [
+                NativeCurrencyAmount::from_nau(1),
+                NativeCurrencyAmount::coins(41_168_512),
+            ] {
+                let address = SpendingKey::from_seed(Digest::default(), key_type).to_address();
+                let output =
+                    TxOutput::onchain_native_currency(amount, Digest::default(), address, true);
+                let announcement = output
+                    .announcement()
+                    .expect("an on-chain output carries a notification");
+                let words = vec![announcement].encode().len() - empty;
+                eprintln!("{key_type}: an on-chain notification adds {words} words");
+                assert!(
+                    u64::try_from(words).unwrap() <= emission::NOTIFICATION_WORDS_BOUND,
+                    "{key_type}: {words} words"
+                );
+            }
+        }
     }
 }

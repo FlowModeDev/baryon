@@ -1,3 +1,8 @@
+// Modified by the Baryon project, 2026: the block subsidy takes the
+// network (docs/design/emission.md, section 1.4); on the Baryon networks
+// the header carries the emission pool after the block (docs/design/emission.md,
+// 4.1).
+
 use std::sync::OnceLock;
 
 use neptune_mutator_set::removal_record::removal_record_list::RemovalRecordList;
@@ -10,6 +15,7 @@ use crate::block::block_body::BlockBody;
 use crate::block::block_body::NUM_GUESSER_FEE_OUTPUTS;
 use crate::block::block_header::BlockHeader;
 use crate::block::block_transaction::BlockTransaction;
+use crate::block::emission;
 use crate::block::mutator_set_update::MutatorSetUpdate;
 use crate::block::pow::LustrationStatus;
 use crate::block::Block;
@@ -116,6 +122,29 @@ impl BlockPrimitiveWitness {
             None => (),
         };
 
+        // Baryon: the emission pool after this block (docs/design/emission.md,
+        // 5.2). A transaction whose burn cannot be computed or whose coinbase
+        // exceeds the pool makes an invalid block either way; its pool is
+        // left at zero.
+        if self.network.is_baryon_family() {
+            let kernel = &self.transaction.kernel;
+            let pool = parent_header
+                .pow
+                .emission_pool()
+                .ok()
+                .and_then(|parent_pool| {
+                    emission::next_pool(
+                        parent_pool,
+                        Block::block_subsidy(self.network, header.height),
+                        emission::block_burn(kernel)?,
+                        kernel.coinbase.unwrap_or_default(),
+                    )
+                });
+            if let Some(pool) = pool {
+                header.pow.set_emission_pool(pool);
+            }
+        }
+
         header
     }
 
@@ -128,7 +157,7 @@ impl BlockPrimitiveWitness {
         self.maybe_body.get_or_init(|| {
             let predecessor_msa = self
                 .predecessor_block
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(self.network)
                 .expect("Predecessor must have mutator set after");
             let predecessor_msa_digest = predecessor_msa
                 .hash();
@@ -473,13 +502,14 @@ mod test_support {
                                             build_predecessor(header, body, appendix.clone());
 
                                         let coinbase_amount = Block::block_subsidy(
+                                            network,
                                             predecessor_block.header().height.next(),
                                         );
                                         let timestamp = predecessor_block.header().timestamp
                                             + network.target_block_interval();
 
                                         let miner_fee_records = predecessor_block
-                                            .guesser_fee_addition_records()
+                                            .guesser_fee_addition_records(network)
                                             .unwrap();
 
                                         let mut mutator_set_accumulator_after_block =

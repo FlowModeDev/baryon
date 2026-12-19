@@ -1,7 +1,14 @@
+// Modified by the Baryon project, 2026: no premine on the Baryon
+// networks, whose genesis holds one output that nobody can open.
+
+use neptune_mutator_set::addition_record::AdditionRecord;
+use neptune_mutator_set::commit;
 use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
 use num_traits::CheckedSub;
+use num_traits::Zero;
 use tasm_lib::prelude::Digest;
+use tasm_lib::prelude::Tip5;
 use tasm_lib::twenty_first::bfe_array;
 use tasm_lib::twenty_first::math::b_field_element::BFieldElement;
 
@@ -268,6 +275,88 @@ impl Block {
         .concat()
     }
 
+    /// The premine of the given network. The Baryon networks are fair
+    /// launches: every coin is a block reward, so their genesis has none.
+    pub(crate) fn premine_distribution_for(
+        network: Network,
+    ) -> Vec<(PremineReceiver, NativeCurrencyAmount)> {
+        if network.is_baryon_family() {
+            vec![]
+        } else {
+            Self::premine_distribution()
+        }
+    }
+
+    /// The coins a network starts with besides block rewards: upstream's
+    /// premine plus the claims pool that redeems the blocks skipped by the
+    /// reboot. Zero on the Baryon networks.
+    pub fn premine_and_claims_pool_for(network: Network) -> NativeCurrencyAmount {
+        if network.is_baryon_family() {
+            NativeCurrencyAmount::zero()
+        } else {
+            crate::block::PREMINE_MAX_SIZE
+                + crate::block::INITIAL_BLOCK_SUBSIDY.scalar_mul(
+                    u32::try_from(
+                        neptune_primitives::block_height::NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT,
+                    )
+                    .unwrap(),
+                )
+        }
+    }
+
+    /// The one output of a Baryon genesis block, which nobody can open: it
+    /// gives each Baryon network a genesis mutator set of its own, as
+    /// upstream's networks have through their premines, and keeps the
+    /// accumulator's index arithmetic away from an empty list. `None` on
+    /// upstream networks.
+    ///
+    /// The UTXO holds no coins. On networks with real proofs it cannot be
+    /// spent, by construction of two digests in Tip5's two domains:
+    ///
+    /// - Its lock-script hash is a hash in Tip5's fixed-length domain. A lock
+    ///   script's hash is a program digest, a hash in the variable-length
+    ///   domain, so a program that matches would take a preimage across the
+    ///   two domains.
+    /// - Its receiver digest is a hash in the variable-length domain. Spending
+    ///   needs a receiver preimage `p` whose fixed-length hash of `(p, 0)`
+    ///   equals it: again a preimage across the two domains.
+    ///
+    /// On the networks whose proofs are mocked, proofs protect no output, this
+    /// one included.
+    pub fn genesis_marker_for(network: Network) -> Option<AdditionRecord> {
+        if !network.is_baryon_family() {
+            return None;
+        }
+        let tagged = |purpose: &str| -> Digest {
+            let elements: Vec<BFieldElement> = format!("Baryon/genesis/{purpose}/v1")
+                .bytes()
+                .map(|byte| BFieldElement::new(byte.into()))
+                .chain([BFieldElement::new(network.id().into())])
+                .collect();
+            Tip5::hash_varlen(&elements)
+        };
+        let lock_script_hash = Tip5::hash_pair(
+            tagged("lock-script"),
+            Digest::new(bfe_array![1, 0, 0, 0, 0]),
+        );
+        let utxo = Utxo::new(lock_script_hash, vec![]);
+
+        Some(commit(
+            Tip5::hash(&utxo),
+            Self::premine_sender_randomness(network),
+            tagged("receiver"),
+        ))
+    }
+
+    /// The premine UTXOs of the given network; empty on the Baryon networks.
+    pub fn premine_utxos_for(network: Network) -> Vec<Utxo> {
+        if network.is_baryon_family() {
+            vec![]
+        } else {
+            Self::premine_utxos()
+        }
+    }
+
     pub fn premine_utxos() -> Vec<Utxo> {
         // August 11, 2025, 12:00 PM UTC. Six months after 1st launch.
         let premine_release_date = Timestamp(BFieldElement::new(1754913600000u64));
@@ -289,6 +378,7 @@ impl Block {
 #[cfg(test)]
 mod tests {
     use neptune_primitives::block_height::NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT;
+    use tasm_lib::twenty_first::prelude::Mmr;
 
     use super::*;
     use crate::block::INITIAL_BLOCK_SUBSIDY;
@@ -312,6 +402,99 @@ mod tests {
         assert!(
             premine_max_size.to_nau_f64() / asymptotic_total_cap.to_nau_f64() < 0.0198f64,
             "Premine must be less than or equal to promised"
+        );
+    }
+
+    #[test]
+    fn baryon_networks_have_no_premine() {
+        for network in [Network::Baryon, Network::BaryonTestnetMock] {
+            assert!(Block::premine_utxos_for(network).is_empty());
+            assert!(Block::premine_distribution_for(network).is_empty());
+            let genesis = Block::genesis(network);
+            let kernel = &genesis.kernel.body.transaction_kernel;
+            assert_eq!(
+                vec![Block::genesis_marker_for(network).unwrap()],
+                kernel.outputs
+            );
+            assert_eq!(Some(NativeCurrencyAmount::zero()), kernel.coinbase);
+            assert_ne!(
+                Block::genesis_digest(network),
+                Block::genesis_digest(Network::Main)
+            );
+        }
+        assert_ne!(
+            Block::genesis_digest(Network::Baryon),
+            Block::genesis_digest(Network::BaryonTestnetMock)
+        );
+    }
+
+    #[test]
+    fn baryon_genesis_holds_one_output_of_its_own_network() {
+        let markers = [Network::Baryon, Network::BaryonTestnetMock]
+            .map(|network| Block::genesis_marker_for(network).unwrap());
+        assert_ne!(markers[0], markers[1]);
+        let upstream = [
+            Network::Main,
+            Network::TestnetMock,
+            Network::RegTest,
+            Network::Testnet(0),
+        ];
+        for network in upstream {
+            assert_eq!(None, Block::genesis_marker_for(network), "{network}");
+        }
+
+        for network in [Network::Baryon, Network::BaryonTestnetMock] {
+            let genesis = Block::genesis(network);
+            let aocl = &genesis.body().mutator_set_accumulator.aocl;
+            assert_eq!(1, aocl.num_leafs(), "{network}");
+            assert_eq!(0, genesis.body().max_aocl_leaf_index(), "{network}");
+
+            // A block template on the genesis block: with an empty genesis,
+            // its leaf index arithmetic went below zero. Block 1
+            // starts the lustration of the network with the subsidy of one
+            // block, over the leaves up to its own.
+            let block = crate::block::test_helpers::invalid_empty_block(&genesis, network);
+            assert_eq!(genesis.header().height.next(), block.header().height);
+            let lustration = block.header().pow.lustration_status().unwrap();
+            assert_eq!(INITIAL_BLOCK_SUBSIDY, lustration.counter, "{network}");
+            assert_eq!(
+                block.body().max_aocl_leaf_index(),
+                lustration.max_lustrating_aocl_leaf_index,
+                "{network}"
+            );
+        }
+    }
+
+    /// Known answers, computed once from this construction: a change of the
+    /// tag, the digests or their domains changes the genesis of a network.
+    #[test]
+    fn baryon_genesis_markers_and_digests_are_these() {
+        let expected = [
+            (
+                "96a849906d17f061d19dfa7d93982b33ba01e1d36539d1c9c571797e2efc46ef3ff4f6ba7f002033",
+                "5ed26c7da5f704b2074a1b4ec6d0c2a8a58196aa467a3e23a8e804cc71c2682f48c78cb6bd0f4d53",
+            ),
+            (
+                "8d838ab2493973f65d41a74a33d7a9954f40756badf37d48a0b56ed0921d69e437e51d07a07445ff",
+                "530ccdc9ac5dedc2e0ffb8df5d419099fd7395e91f9528eb962774be93886e12ac287cb86de31b8c",
+            ),
+        ]
+        .map(|(marker, genesis)| (marker.to_string(), genesis.to_string()));
+        let found = [Network::Baryon, Network::BaryonTestnetMock].map(|network| {
+            let marker = Block::genesis_marker_for(network).unwrap();
+            (
+                marker.canonical_commitment.to_hex(),
+                Block::genesis(network).hash().to_hex(),
+            )
+        });
+        assert_eq!(expected, found);
+    }
+
+    #[test]
+    fn upstream_networks_keep_their_premine() {
+        assert_eq!(
+            Block::premine_utxos().len(),
+            Block::premine_utxos_for(Network::Main).len()
         );
     }
 

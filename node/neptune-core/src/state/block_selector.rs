@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the block test helpers take
+// the network (docs/design/emission.md, 2.3).
+
 //! Resolving a [`BlockSelector`] to a concrete block digest requires node
 //! state, so that logic lives here as an extension trait. The selector type
 //! itself lives in `neptune-primitives` so lightweight clients can use it.
@@ -99,7 +102,7 @@ pub mod tests {
             kernel: tx_kernel,
             proof: TransactionProof::invalid(),
         };
-        let block1 = invalid_block_with_transaction(&genesis, tx_block1);
+        let block1 = invalid_block_with_transaction(&genesis, tx_block1, Network::Main);
         let block1_digest = block1.hash();
         let block1_height: BlockHeight = 1.into();
 

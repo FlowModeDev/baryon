@@ -1,3 +1,7 @@
+// Modified by the Baryon project, 2026: the mutator set after a
+// block and the block test helpers take the network (docs/design/emission.md,
+// 2.3).
+
 use std::sync::Arc;
 
 use itertools::Itertools;
@@ -316,7 +320,10 @@ async fn fake_genesis_on_main_net_accepts_a_successor() {
         .accumulator()
         .await;
     assert_eq!(
-        successor.mutator_set_accumulator_after().unwrap().hash(),
+        successor
+            .mutator_set_accumulator_after(network)
+            .unwrap()
+            .hash(),
         archival_mutator_set.hash()
     );
 }
@@ -481,7 +488,10 @@ async fn reorganisation_across_epsilon_activation_on_main_net() {
             .accumulator()
             .await;
         assert_eq!(
-            block.mutator_set_accumulator_after().unwrap().hash(),
+            block
+                .mutator_set_accumulator_after(bob.cli().network)
+                .unwrap()
+                .hash(),
             archival.hash(),
             "archival state must follow the tip at height {}",
             block.header().height
@@ -596,7 +606,7 @@ async fn lustration_counter_errors() {
     assert!(!kernel_with_lustration.announcements.is_empty());
 
     let missing_lustrations: Block =
-        invalid_block_with_tx_kernel(&parent, kernel_without_lustration);
+        invalid_block_with_tx_kernel(&parent, kernel_without_lustration, network);
     assert_error(
         missing_lustrations,
         &parent,
@@ -604,7 +614,7 @@ async fn lustration_counter_errors() {
     )
     .await;
     let makes_counter_negative: Block =
-        invalid_block_with_tx_kernel(&parent, kernel_with_lustration);
+        invalid_block_with_tx_kernel(&parent, kernel_with_lustration, network);
     assert_error(
         makes_counter_negative,
         &parent,

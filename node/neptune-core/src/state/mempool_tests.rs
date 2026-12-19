@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the mempool and the mutator
+// set after a block take the network (docs/design/emission.md, 2.3).
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -72,9 +75,13 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::ProofCollection,
             sync_block,
+            Network::Main,
         );
         let txs = make_plenty_mock_transaction_supported_by_invalid_single_proofs(num_txs);
-        let mutator_set_hash = sync_block.mutator_set_accumulator_after().unwrap().hash();
+        let mutator_set_hash = sync_block
+            .mutator_set_accumulator_after(Network::Main)
+            .unwrap()
+            .hash();
         for mut tx in txs {
             tx.kernel = TransactionKernelModifier::default()
                 .mutator_set_hash(mutator_set_hash)
@@ -172,7 +179,9 @@ mod tests {
         network: Network,
     ) {
         let consensus_rule_set = ConsensusRuleSet::infer_from(network, new_block.header().height);
-        let old_mutator_set = previous_block.mutator_set_accumulator_after().unwrap();
+        let old_mutator_set = previous_block
+            .mutator_set_accumulator_after(network)
+            .unwrap();
         let mutator_set_update = new_block.mutator_set_update(network).unwrap();
 
         while let Some((old_kernel, old_single_proof, upgrade_priority)) =
@@ -505,7 +514,12 @@ mod tests {
             .await;
 
         // Add this transaction to a mempool
-        let mut mempool = Mempool::new(ByteSize::gb(1), TxProvingCapability::SingleProof, &block_1);
+        let mut mempool = Mempool::new(
+            ByteSize::gb(1),
+            TxProvingCapability::SingleProof,
+            &block_1,
+            network,
+        );
         mempool.insert(tx_by_bob.clone(), UpgradePriority::Irrelevant);
 
         // Create another transaction that's valid to be included in block 2, but isn't actually
@@ -596,7 +610,7 @@ mod tests {
 
         // Create a new block to verify that the non-mined transaction contains
         // updated and valid-again mutator set data
-        let block2_msa = block_2.mutator_set_accumulator_after().unwrap();
+        let block2_msa = block_2.mutator_set_accumulator_after(network).unwrap();
         let mut tx_by_alice_updated: Transaction = mempool.get_transactions_for_block_composition(
             consensus_rule_set,
             network,
@@ -690,6 +704,7 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::SingleProof,
             &genesis_block,
+            network,
         );
 
         let consensus_rule_set = ConsensusRuleSet::HardforkDelta;
@@ -765,6 +780,7 @@ mod tests {
             ByteSize::gb(1),
             TxProvingCapability::SingleProof,
             &Block::genesis(network),
+            network,
         );
         let (bottom, middle, final_tx, _) = nested_mergers(ConsensusRuleSet::HardforkDelta).await;
         let tx_msa_hash = final_tx.kernel.mutator_set_hash;
@@ -864,8 +880,12 @@ mod tests {
             network.launch_date() + Timestamp::hours(1),
             network,
         );
-        let mut mempool =
-            Mempool::new(ByteSize::gb(1), TxProvingCapability::SingleProof, &block_1a);
+        let mut mempool = Mempool::new(
+            ByteSize::gb(1),
+            TxProvingCapability::SingleProof,
+            &block_1a,
+            network,
+        );
 
         let consensus_rule_set = ConsensusRuleSet::HardforkDelta;
         let (((a, b), c), _) = merge_tx_triplet(consensus_rule_set).await;
@@ -953,8 +973,11 @@ mod tests {
             .unwrap()
             .transaction;
         assert!(never_mined_tx.is_valid(network, consensus_rule_set).await);
-        assert!(never_mined_tx
-            .is_confirmable_relative_to(&genesis_block.mutator_set_accumulator_after().unwrap()));
+        assert!(never_mined_tx.is_confirmable_relative_to(
+            &genesis_block
+                .mutator_set_accumulator_after(network)
+                .unwrap()
+        ));
 
         alice
             .lock_guard_mut()
@@ -1010,7 +1033,7 @@ mod tests {
             );
             assert!(
                 mempool_txs[0].is_confirmable_relative_to(
-                    &next_block.mutator_set_accumulator_after().unwrap(),
+                    &next_block.mutator_set_accumulator_after(network).unwrap(),
                 ),
                 "Mempool tx must stay confirmable after new block of height {} has been applied \
                 and SP-backed transactions have been updated.",
@@ -1059,7 +1082,7 @@ mod tests {
                 )
                 .iter()
                 .all(|tx| tx.is_confirmable_relative_to(
-                    &block_1b.mutator_set_accumulator_after().unwrap(),
+                    &block_1b.mutator_set_accumulator_after(network).unwrap(),
                 )),
             "All retained txs in the mempool must be confirmable relative to the new block.
              Or the mempool must be empty."
@@ -1201,6 +1224,7 @@ mod tests {
                 ByteSize::gb(1),
                 TxProvingCapability::SingleProof,
                 &Block::genesis(network),
+                network,
             );
             mempool.set_tip_digest(block1.header().prev_block_digest);
 
@@ -1237,6 +1261,7 @@ mod tests {
                 ByteSize::gb(1),
                 TxProvingCapability::SingleProof,
                 &Block::genesis(network),
+                network,
             );
             mempool.set_tip_digest(block1.header().prev_block_digest);
 
@@ -1279,6 +1304,7 @@ mod tests {
                 ByteSize::gb(1),
                 TxProvingCapability::SingleProof,
                 &Block::genesis(network),
+                network,
             );
             mempool.set_tip_digest(block_bottom.header().prev_block_digest);
 
@@ -1382,6 +1408,7 @@ mod tests {
                     ByteSize::gb(1),
                     TxProvingCapability::SingleProof,
                     &genesis_block,
+                    network,
                 );
 
                 // First insert a PW backed transaction to ensure PW is
@@ -1403,7 +1430,9 @@ mod tests {
                     update_jobs,
                     &mut mempool,
                     &block1,
-                    &genesis_block.mutator_set_accumulator_after().unwrap(),
+                    &genesis_block
+                        .mutator_set_accumulator_after(network)
+                        .unwrap(),
                     network,
                 )
                 .await;
@@ -1414,7 +1443,7 @@ mod tests {
                         .unwrap()
                         .clone()
                         .is_confirmable_relative_to(
-                            &block1.mutator_set_accumulator_after().unwrap()
+                            &block1.mutator_set_accumulator_after(network).unwrap()
                         ),
                     "transaction must be updatable"
                 );
@@ -1445,6 +1474,7 @@ mod tests {
                 ByteSize::gb(1),
                 TxProvingCapability::SingleProof,
                 &genesis_block,
+                network,
             );
 
             // Insert synced transaction into mempool, verify no transaction
@@ -1490,6 +1520,7 @@ mod tests {
                 ByteSize::gb(1),
                 TxProvingCapability::SingleProof,
                 &Block::genesis(Network::Main),
+                Network::Main,
             );
             mempool.set_tip_mutator_set_hash(tx.kernel.mutator_set_hash);
             mempool.insert(tx, UpgradePriority::Irrelevant);
@@ -1541,6 +1572,7 @@ mod tests {
                 ByteSize::gb(1),
                 TxProvingCapability::SingleProof,
                 &genesis_block,
+                network,
             );
             mempool.insert(pc_tx.into(), UpgradePriority::Irrelevant);
 
@@ -1743,7 +1775,7 @@ mod tests {
 
         let genesis_block = Block::genesis(network);
         let mutator_set_hash = genesis_block
-            .mutator_set_accumulator_after()
+            .mutator_set_accumulator_after(network)
             .unwrap()
             .hash();
 

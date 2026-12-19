@@ -1,3 +1,8 @@
+// Modified by the Baryon project, 2026: the block subsidy takes the
+// network (docs/design/emission.md, section 1.4); so do the mutator set
+// after a block, the guesser's UTXOs and the block test helpers
+// (docs/design/emission.md, 2.3).
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) mod tests {
@@ -228,7 +233,7 @@ pub(super) mod tests {
             .await
             .unwrap()
             .transaction;
-        let block_1a = invalid_block_with_transaction(&genesis_block, (*big_tx).clone());
+        let block_1a = invalid_block_with_transaction(&genesis_block, (*big_tx).clone(), network);
 
         let config_1b = TxCreationConfig::default()
             .recover_change_on_chain(alice_key.into())
@@ -246,7 +251,7 @@ pub(super) mod tests {
             .await
             .unwrap()
             .transaction;
-        let block_1b = invalid_block_with_transaction(&genesis_block, (*empty_tx).clone());
+        let block_1b = invalid_block_with_transaction(&genesis_block, (*empty_tx).clone(), network);
 
         alice.set_new_tip(block_1a.clone()).await.unwrap();
         alice.set_new_tip(block_1b.clone()).await.unwrap();
@@ -267,7 +272,7 @@ pub(super) mod tests {
         );
 
         assert_eq!(
-            num_premine_utxos + block_1b.kernel.guesser_fee_utxos().unwrap().len(),
+            num_premine_utxos + block_1b.kernel.guesser_fee_utxos(network).unwrap().len(),
             alice
                 .lock_guard()
                 .await
@@ -335,7 +340,8 @@ pub(super) mod tests {
                 .await
                 .unwrap()
                 .transaction;
-            let next_block = invalid_block_with_transaction(&previous_block, (*tx).clone());
+            let next_block =
+                invalid_block_with_transaction(&previous_block, (*tx).clone(), network);
 
             // 2. Update archival-mutator set with produced block
             alice.set_new_tip(next_block.clone()).await.unwrap();
@@ -354,7 +360,9 @@ pub(super) mod tests {
             .hash()
             .await;
         positive_prop_ms_update_to_tip(
-            &genesis_block.mutator_set_accumulator_after().unwrap(),
+            &genesis_block
+                .mutator_set_accumulator_after(network)
+                .unwrap(),
             alice.lock_guard_mut().await.chain.archival_state_mut(),
             num_blocks,
         )
@@ -411,7 +419,10 @@ pub(super) mod tests {
             let (mock_block_1b, _) =
                 make_mock_block(&genesis_block, None, alice_key, rng.random(), network);
             expected_num_utxos += mock_block_1b.body().transaction_kernel.outputs.len()
-                + mock_block_1b.guesser_fee_addition_records().unwrap().len();
+                + mock_block_1b
+                    .guesser_fee_addition_records(network)
+                    .unwrap()
+                    .len();
 
             // 4. Update mutator set with this new block of height 1.
             alice
@@ -722,7 +733,7 @@ pub(super) mod tests {
                 .confirmed_available_balance(block_height, in_seven_months)
         );
 
-        let block_subsidy = Block::block_subsidy(block_1.header().height);
+        let block_subsidy = Block::block_subsidy(network, block_1.header().height);
         let mut liquid_reward = block_subsidy;
         liquid_reward.div_two();
         assert_eq!(
@@ -965,7 +976,10 @@ pub(super) mod tests {
             let state = state_lock.lock_guard().await;
 
             assert_eq!(
-                block_2.mutator_set_accumulator_after().unwrap().hash(),
+                block_2
+                    .mutator_set_accumulator_after(network)
+                    .unwrap()
+                    .hash(),
                 state
                     .chain
                     .archival_state()
@@ -986,7 +1000,9 @@ pub(super) mod tests {
         // Test that the MS-update to tip functions works for blocks with inputs
         // and outputs.
         positive_prop_ms_update_to_tip(
-            &genesis_block.mutator_set_accumulator_after().unwrap(),
+            &genesis_block
+                .mutator_set_accumulator_after(network)
+                .unwrap(),
             premine_rec
                 .lock_guard_mut()
                 .await
@@ -996,7 +1012,7 @@ pub(super) mod tests {
         )
         .await;
         positive_prop_ms_update_to_tip(
-            &block_1.mutator_set_accumulator_after().unwrap(),
+            &block_1.mutator_set_accumulator_after(network).unwrap(),
             premine_rec
                 .lock_guard_mut()
                 .await

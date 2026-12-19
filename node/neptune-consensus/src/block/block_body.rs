@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: on the Baryon networks the
+// guesser reward is the fee minus the burn (docs/design/emission.md, 2.3).
+
 use std::sync::OnceLock;
 
 use get_size2::GetSize;
@@ -7,6 +10,8 @@ use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::mast_hash::HasDiscriminant;
 use neptune_primitives::mast_hash::MastHash;
+use neptune_primitives::network::Network;
+use num_traits::CheckedSub;
 use serde::Deserialize;
 use serde::Serialize;
 use strum::EnumCount;
@@ -20,6 +25,7 @@ use tasm_lib::twenty_first::prelude::Mmr;
 use tasm_lib::twenty_first::util_types::mmr::mmr_accumulator::MmrAccumulator;
 
 use crate::block::block_validation_error::BlockValidationError;
+use crate::block::emission;
 use crate::block::mutator_set_update::MutatorSetUpdate;
 use crate::prelude::twenty_first;
 use crate::transaction::transaction_kernel::TransactionKernel;
@@ -201,13 +207,26 @@ impl BlockBody {
 
     /// The amount rewarded to the guesser who finds a valid nonce for this
     /// block.
-    pub fn total_guesser_reward(&self) -> Result<NativeCurrencyAmount, BlockValidationError> {
+    ///
+    /// Baryon: on the Baryon networks the burn of the block's transaction
+    /// weight is taken out of the fee first (docs/design/emission.md, 2.3).
+    /// The reward is never negative: a fee that does not cover the burn is an
+    /// error, as is a burn that cannot be computed.
+    pub fn total_guesser_reward(
+        &self,
+        network: Network,
+    ) -> Result<NativeCurrencyAmount, BlockValidationError> {
         let r = self.transaction_kernel.fee;
         if r.is_negative() {
-            Err(BlockValidationError::NegativeFee)
-        } else {
-            Ok(r)
+            return Err(BlockValidationError::NegativeFee);
         }
+        if !network.is_baryon_family() {
+            return Ok(r);
+        }
+        let burn = emission::block_burn(&self.transaction_kernel)
+            .ok_or(BlockValidationError::BurnNotCovered)?;
+        r.checked_sub(&burn)
+            .ok_or(BlockValidationError::BurnNotCovered)
     }
 }
 

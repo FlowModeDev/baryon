@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the mutator set after a
+// block takes the network (docs/design/emission.md, 2.3).
+
 mod common;
 
 use std::collections::HashSet;
@@ -123,7 +126,9 @@ async fn rpc_accepts_tx_synced_to_ancestor(
         .await?;
     bob.wait_until_block_height(3, timeout_secs).await?;
     let block_3 = alice.gsl.lock_guard().await.chain.tip().to_owned();
-    let mutator_set_3 = block_3.mutator_set_accumulator_after().unwrap();
+    let mutator_set_3 = block_3
+        .mutator_set_accumulator_after(alice.gsl.cli().network)
+        .unwrap();
 
     alice.gsl.api_mut().regtest_mut().freeze().await;
     bob.gsl
@@ -133,7 +138,9 @@ async fn rpc_accepts_tx_synced_to_ancestor(
         .await?;
     let bob_tip = bob.gsl.lock_guard().await.chain.tip().to_owned();
     assert_eq!(3 + depth, u64::from(bob_tip.header().height));
-    let bob_tip_mutator_set = bob_tip.mutator_set_accumulator_after().unwrap();
+    let bob_tip_mutator_set = bob_tip
+        .mutator_set_accumulator_after(bob.gsl.cli().network)
+        .unwrap();
 
     let payment_amount = NativeCurrencyAmount::coins_from_str("2.45")?;
     let fee_amount = NativeCurrencyAmount::coins_from_str("0.5")?;

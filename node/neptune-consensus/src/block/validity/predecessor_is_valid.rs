@@ -1,3 +1,12 @@
+// Modified by the Baryon project, 2026: added the variant of this
+// program for networks whose proof of work is RandomX, which every node checks
+// natively, and the claims of those networks name it; the variant applies the
+// Baryon emission (docs/design/emission.md, 4.3): the schedule
+// without the inherited offset, the burn of the previous block's fee, its
+// emission pool against its predecessor's, and the pool in the claim's output.
+// The parent's information carries its emission pool and takes the network.
+// Upstream's program is unchanged.
+
 use std::sync::OnceLock;
 
 use get_size2::GetSize;
@@ -12,6 +21,9 @@ use num_bigint::BigUint;
 use serde::Deserialize;
 use serde::Serialize;
 use tasm_lib::arithmetic::i128::lt::Lt as I128Lt;
+use tasm_lib::arithmetic::u128::lt::Lt as U128Lt;
+use tasm_lib::arithmetic::u128::safe_add::SafeAdd as U128SafeAdd;
+use tasm_lib::arithmetic::u128::shift_right_static::ShiftRightStatic as U128ShiftRightStatic;
 use tasm_lib::arithmetic::u128::sub::Sub as U128Sub;
 use tasm_lib::arithmetic::u160::lt::Lt as U160Lt;
 use tasm_lib::arithmetic::u192::safe_add::SafeAdd as U192SafeAdd;
@@ -42,6 +54,7 @@ use tasm_lib::verifier::stark_verify::StarkVerify;
 use super::apply_addition_records::ApplyAdditionRecords;
 use super::block_program::BlockProgram;
 use super::block_subsidy::BlockSubsidy;
+use super::burn_of_counts::BurnOfCounts;
 use super::difficulty_control::DifficultyControl;
 use super::epoch_table::Epoch;
 use super::epoch_table::EpochTable;
@@ -71,6 +84,7 @@ use crate::block::block_body::NUM_GUESSER_FEE_OUTPUTS;
 use crate::block::block_header::BlockHeader;
 use crate::block::block_header::BlockPow;
 use crate::block::block_validation_error::BlockValidationRule;
+use crate::block::emission;
 use crate::block::pow::LustrationStatus;
 use crate::block::pow::PowValidationError;
 use crate::block::pow::POW_MEMORY_TREE_HEIGHT;
@@ -285,6 +299,8 @@ impl From<&PredecessorIsValidWitness> for PredecessorIsValidWitnessMemory {
 ///  - hash of the mutator set after the previous block
 ///  - proof of work since activation
 ///  - hash of the latest block below the activation height
+///  - Baryon, in the variant that tracks the emission pool only: previous
+///    block's emission pool
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, GetSize, BFieldCodec)]
 pub struct PredecessorIsValid {
     /// Whether to verify the previous block's proof. Only ever false in tests.
@@ -293,6 +309,24 @@ pub struct PredecessorIsValid {
     /// variable, meaning that two different programs are produced based on
     /// this value.
     verifies_prev_block_proof: bool,
+
+    /// Whether to assert that the previous block's hash meets the target of
+    /// its difficulty: upstream's proof-of-work rule. False only on networks
+    /// whose proof of work is RandomX, which cannot be checked in Triton VM
+    /// and which every node checks natively instead.
+    ///
+    /// A compile-time variable like the one above: each value produces a
+    /// different program, with its own digest.
+    asserts_prev_block_work: bool,
+
+    /// Baryon: whether the program applies the Baryon networks' emission
+    /// (docs/design/emission.md, 4.3): the halving schedule without the offset
+    /// Neptune kept from its 2025 restart, the burn that the previous block's
+    /// fee must cover and that its guesser does not get, and its emission pool,
+    /// which must follow from its predecessor's and which the claim's output
+    /// carries on. True only on the Baryon networks. A compile-time variable
+    /// like the two above.
+    tracks_emission_pool: bool,
 }
 
 /// What a block's successor needs of it, besides the mutator set after it.
@@ -320,22 +354,32 @@ pub struct ParentBlockInfo {
     /// program for predecessor validity. The hash of the block the predecessor
     /// is valid chain is built on.
     pub activation_parent_hash: Digest,
+
+    /// Baryon: the parent's emission pool, as its PoW field holds it, on the
+    /// Baryon networks; `None` elsewhere, and if it does not decode. The
+    /// output of the Baryon variant's claim carries it after the fields
+    /// above (docs/design/emission.md, 4.2).
+    pub emission_pool: Option<NativeCurrencyAmount>,
 }
 
 impl ParentBlockInfo {
     /// Describe this block the way that the output of the `PredecessorIsValid`
     /// program execution describes its parent.
+    ///
+    /// Baryon: on the network of the chain that holds the block, whose burn
+    /// may reduce the guesser's UTXOs and so the mutator set after it.
     pub fn of_block(
         prev_block: &Block,
         work_since_activation: ProofOfWork,
         activation_parent_hash: Digest,
+        network: Network,
     ) -> Self {
         let header = prev_block.header();
         // The mutator set the next block's transaction is built on. A
         // previous block whose fee is negative is rejected regardless, so
         // any value serves for it.
         let mutator_set_after_prev_block = prev_block
-            .mutator_set_accumulator_after()
+            .mutator_set_accumulator_after(network)
             .map(|mutator_set| mutator_set.hash())
             .unwrap_or_default();
         Self {
@@ -347,13 +391,30 @@ impl ParentBlockInfo {
             mutator_set_hash: mutator_set_after_prev_block,
             work_since_activation,
             activation_parent_hash,
+            emission_pool: network
+                .is_baryon_family()
+                .then(|| header.pow.emission_pool().ok())
+                .flatten(),
         }
     }
 
     /// The claim's output. An absent lustration status takes the width of
     /// one, so that the fields after it keep the offsets
     /// [`PredecessorIsValid::parse_output`] reads them at.
-    pub fn encode(&self) -> Vec<BFieldElement> {
+    ///
+    /// Baryon: the output of a program that tracks the emission pool ends
+    /// with the pool, which takes its width in zeros when it is absent. The
+    /// program refuses a previous block whose pool does not decode, so a
+    /// proven claim never carries those zeros for want of a pool.
+    pub fn encode(&self, tracks_emission_pool: bool) -> Vec<BFieldElement> {
+        let emission_pool = if tracks_emission_pool {
+            self.emission_pool.map_or_else(
+                || vec![bfe!(0); NativeCurrencyAmount::static_length().unwrap()],
+                |pool| pool.encode(),
+            )
+        } else {
+            vec![]
+        };
         let output = [
             self.hash.values().to_vec(),
             self.lustration_status
@@ -365,10 +426,11 @@ impl ParentBlockInfo {
             self.mutator_set_hash.values().to_vec(),
             self.work_since_activation.encode(),
             self.activation_parent_hash.values().to_vec(),
+            emission_pool,
         ]
         .concat();
         assert_eq!(
-            PredecessorIsValid::output_len(),
+            PredecessorIsValid::output_len_when(tracks_emission_pool),
             output.len(),
             "Claim's output length must have expected value"
         );
@@ -377,13 +439,64 @@ impl ParentBlockInfo {
 }
 
 impl PredecessorIsValid {
+    // Baryon: reason reworded, since `for_network` returns another variant
+    // outside tests.
     #[expect(
         clippy::new_without_default,
-        reason = "the other variant is for tests only"
+        reason = "no single default: the program depends on the network, see `for_network`"
     )]
     pub fn new() -> Self {
         Self {
             verifies_prev_block_proof: true,
+            asserts_prev_block_work: true,
+            tracks_emission_pool: false,
+        }
+    }
+
+    /// The program whose claim the blocks of this network carry: upstream's
+    /// program, except on the networks whose proof of work is RandomX, where
+    /// the program leaves the previous block's work to the native check.
+    ///
+    /// The variant of a network cannot change once the network has blocks:
+    /// the program's digest is part of the claim every block must carry.
+    ///
+    /// Baryon: the variant that tracks the emission pool checks a mined
+    /// parent's coinbase bound with the rules of an activated parent, which
+    /// reach every mined parent only if the program is active from height 1
+    /// (docs/design/emission.md, 4.3). Panics on a network where it is not.
+    pub fn for_network(network: Network) -> Self {
+        let tracks_emission_pool = network.is_baryon_family();
+        assert!(
+            !tracks_emission_pool
+                || ConsensusRuleSet::epsilon_activation_block_height(network)
+                    == BlockHeight::genesis().next(),
+            "the emission's rules must reach every mined parent on {network}"
+        );
+        Self {
+            asserts_prev_block_work: !network.uses_randomx(),
+            tracks_emission_pool,
+            ..Self::new()
+        }
+    }
+
+    /// Baryon: the subsidy snippet of this program's emission: upstream's, or
+    /// the one without the inherited generation offset.
+    fn block_subsidy_snippet(&self) -> BlockSubsidy {
+        if self.tracks_emission_pool {
+            BlockSubsidy::BARYON
+        } else {
+            BlockSubsidy::UPSTREAM
+        }
+    }
+
+    /// Baryon: the generation offset of this program's emission, as
+    /// [`Self::block_subsidy_snippet`] applies it, for the Rust shadow.
+    #[cfg(test)]
+    fn generation_offset(&self) -> u64 {
+        if self.tracks_emission_pool {
+            0
+        } else {
+            neptune_primitives::block_height::NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT
         }
     }
 
@@ -432,7 +545,7 @@ impl PredecessorIsValid {
         let version = ConsensusRuleSet::infer_from(network, height)
             .triton_proof_version()
             .version();
-        Claim::new(Self::new().hash())
+        Claim::new(Self::for_network(network).hash())
             .with_input(input)
             .about_version(version)
     }
@@ -487,23 +600,55 @@ impl PredecessorIsValid {
         Self::output_work_since_activation_offset() + ProofOfWork::static_length().unwrap()
     }
 
-    /// Number of words in the claim's output.
-    fn output_len() -> usize {
+    /// Baryon: where in the claim's output the variant that tracks the
+    /// emission pool puts the previous block's pool: after every field of
+    /// upstream's output, so that their offsets are the same in both.
+    fn output_emission_pool_offset() -> usize {
         Self::output_activation_parent_offset() + Digest::LEN
+    }
+
+    /// Number of words in the claim's output of a program that does, or does
+    /// not, track the emission pool.
+    fn output_len_when(tracks_emission_pool: bool) -> usize {
+        let emission_pool_len = if tracks_emission_pool {
+            NativeCurrencyAmount::static_length().unwrap()
+        } else {
+            0
+        };
+        Self::output_emission_pool_offset() + emission_pool_len
+    }
+
+    /// Number of words in the claim's output.
+    fn output_len(&self) -> usize {
+        Self::output_len_when(self.tracks_emission_pool)
     }
 
     /// The previous block as a claim's output describes it. None if the
     /// output does not have the layout [`Self::claim`] gives it.
-    pub fn parse_output(output: &[BFieldElement]) -> Option<ParentBlockInfo> {
+    ///
+    /// Baryon: the layout of this program's claims; the variant that tracks
+    /// the emission pool reads the pool, which is `None` if it does not
+    /// decode as the PoW field's pool decodes. Other programs leave it
+    /// `None`.
+    pub fn parse_output(&self, output: &[BFieldElement]) -> Option<ParentBlockInfo> {
         let timestamp_offset = Self::output_timestamp_offset();
         let cumulative_pow_offset = Self::output_cumulative_pow_offset();
         let difficulty_offset = Self::output_difficulty_offset();
         let mutator_set_offset = Self::output_mutator_set_offset();
         let work_offset = Self::output_work_since_activation_offset();
         let activation_parent_offset = Self::output_activation_parent_offset();
-        if output.len() != Self::output_len() {
+        let emission_pool_offset = Self::output_emission_pool_offset();
+        if output.len() != self.output_len() {
             return None;
         }
+        let emission_pool = if self.tracks_emission_pool {
+            NativeCurrencyAmount::decode(&output[emission_pool_offset..])
+                .ok()
+                .map(|pool| *pool)
+                .filter(|pool| !pool.is_negative())
+        } else {
+            None
+        };
         Some(ParentBlockInfo {
             hash: Digest::new(output[..Digest::LEN].try_into().unwrap()),
             lustration_status: LustrationStatus::decode(&output[Digest::LEN..timestamp_offset])
@@ -523,8 +668,11 @@ impl PredecessorIsValid {
             )
             .ok()?,
             activation_parent_hash: Digest::new(
-                output[activation_parent_offset..].try_into().unwrap(),
+                output[activation_parent_offset..emission_pool_offset]
+                    .try_into()
+                    .unwrap(),
             ),
+            emission_pool,
         })
     }
 
@@ -540,12 +688,23 @@ impl PredecessorIsValid {
     /// parent hash will be that of the parent block since that's what a
     /// `PredecessorIsValid` program execution *would* have returned, if it had
     /// run prior to activation.
+    ///
+    /// Baryon: the native values follow the network's emission and the
+    /// output's layout follows this program's, so the two must agree: panics
+    /// unless this program tracks the emission pool exactly on the Baryon
+    /// networks, as [`Self::for_network`] gives it.
     pub fn parent_block_info(
         &self,
         prev_block: &Block,
         current_epochs: &EpochTable,
         genesis_digest: Digest,
+        network: Network,
     ) -> ParentBlockInfo {
+        assert_eq!(
+            network.is_baryon_family(),
+            self.tracks_emission_pool,
+            "a claim of this program cannot describe a block of {network}"
+        );
         let own_claim = if prev_block.header().height < current_epochs.activation_height()
             || prev_block.hash() == genesis_digest
         {
@@ -555,7 +714,7 @@ impl PredecessorIsValid {
                 .appendix()
                 .iter()
                 .find(|claim| {
-                    Self::is_own_claim_about(
+                    self.is_own_claim_about(
                         self.hash(),
                         claim,
                         prev_block.body().mast_hash(),
@@ -564,14 +723,19 @@ impl PredecessorIsValid {
                         current_epochs,
                     )
                 })
-                .and_then(|claim| Self::parse_output(&claim.output))
+                .and_then(|claim| self.parse_output(&claim.output))
         };
         let work_since_activation = own_claim
             .map_or_default(|parent| parent.work_since_activation + prev_block.header().difficulty);
         let activation_parent_hash =
             own_claim.map_or_else(|| prev_block.hash(), |parent| parent.activation_parent_hash);
 
-        ParentBlockInfo::of_block(prev_block, work_since_activation, activation_parent_hash)
+        ParentBlockInfo::of_block(
+            prev_block,
+            work_since_activation,
+            activation_parent_hash,
+            network,
+        )
     }
 
     /// Returns true if the claim is about this program, with the specified
@@ -580,7 +744,10 @@ impl PredecessorIsValid {
     /// The claim must agree with all parameters except the epochs table where
     /// a prefix is allowed if the new epochs were not yet active at the claim's
     /// block height.
+    ///
+    /// Baryon: the output must have this program's length.
     fn is_own_claim_about(
+        &self,
         own_program_digest: Digest,
         claim: &Claim,
         prev_block_body_mh: Digest,
@@ -600,7 +767,7 @@ impl PredecessorIsValid {
         claim.program_digest == own_program_digest
             && claim.version == version
             && claim.input.len() == Self::input_len()
-            && claim.output.len() == Self::output_len()
+            && claim.output.len() == self.output_len()
             && claim.input.starts_with(&input_start)
             && EpochTable::decode(&claim.input[input_start.len()..])
                 .is_ok_and(|found| found.is_prefix_of_up_to(current_epochs, prev_block_height))
@@ -619,6 +786,7 @@ impl PredecessorIsValid {
     }
 
     /// The claim for this program execution.
+    #[expect(clippy::too_many_arguments, reason = "Baryon: the network was added")]
     pub fn claim(
         &self,
         next_block_body_mh: Digest,
@@ -627,6 +795,7 @@ impl PredecessorIsValid {
         genesis_digest: Digest,
         epochs: &EpochTable,
         consensus_rule_set: ConsensusRuleSet,
+        network: Network,
     ) -> Claim {
         self.claim_at(
             next_block_body_mh,
@@ -635,6 +804,7 @@ impl PredecessorIsValid {
             genesis_digest,
             epochs,
             consensus_rule_set,
+            network,
         )
     }
 
@@ -642,16 +812,18 @@ impl PredecessorIsValid {
     /// network's genesis block, table and rule set at the block's height.
     pub fn claim_about(prev_block: &Block, next_block_body_mh: Digest, network: Network) -> Claim {
         let height = prev_block.header().height.next();
-        Self::new().claim_at(
+        Self::for_network(network).claim_at(
             next_block_body_mh,
             height,
             prev_block,
             Block::genesis_digest(network),
             &ConsensusRuleSet::epoch_table(network),
             ConsensusRuleSet::infer_from(network, height),
+            network,
         )
     }
 
+    #[expect(clippy::too_many_arguments, reason = "Baryon: the network was added")]
     fn claim_at(
         &self,
         next_block_body_mh: Digest,
@@ -660,6 +832,7 @@ impl PredecessorIsValid {
         genesis_digest: Digest,
         epochs: &EpochTable,
         consensus_rule_set: ConsensusRuleSet,
+        network: Network,
     ) -> Claim {
         let input = Self::claim_input(
             next_block_body_mh,
@@ -668,8 +841,8 @@ impl PredecessorIsValid {
             epochs,
         );
         let output = self
-            .parent_block_info(prev_block, epochs, genesis_digest)
-            .encode();
+            .parent_block_info(prev_block, epochs, genesis_digest, network)
+            .encode(self.tracks_emission_pool);
 
         Claim::new(self.hash())
             .with_input(input)
@@ -723,7 +896,7 @@ impl TritonProgram for PredecessorIsValid {
         let append_to_mmr = library.import(Box::new(CalculateNewPeaksFromAppend));
         let memcpy = library.import(Box::new(MemCpy));
         let i128_lt = library.import(Box::new(I128Lt));
-        let block_subsidy = library.import(Box::new(BlockSubsidy));
+        let block_subsidy = library.import(Box::new(self.block_subsidy_snippet()));
         let u160_lt = library.import(Box::new(U160Lt));
         let u64_lt = library.import(Box::new(U64Lt));
         let u192_safe_add = library.import(Box::new(U192SafeAdd));
@@ -775,7 +948,37 @@ impl TritonProgram for PredecessorIsValid {
             addi -1 pick 1 addi 1 pick 1
             // _ *block_proof block_proof_size
         );
-        let meets_threshold = library.import(Box::new(MeetsThreshold));
+        // Baryon: the variant without the work assertion does not import the
+        // snippet, so that its program holds no code it never calls.
+        let meets_threshold = self
+            .asserts_prev_block_work
+            .then(|| library.import(Box::new(MeetsThreshold)));
+
+        // Baryon: the static memory and the snippets of the emission's rules,
+        // in the variant that tracks the emission pool only
+        // (docs/design/emission.md, 4.3): the previous block's burn and its
+        // emission pool, the release's shift, and u128 arithmetic. They come
+        // after every allocation and import above, so that no static address
+        // of upstream's program moves.
+        let emission_memory_and_snippets = self.tracks_emission_pool.then(|| {
+            let amount_len = NativeCurrencyAmount::static_length().unwrap() as u32;
+            let burn_prev_alloc = library.kmalloc(amount_len);
+            let pool_prev_alloc = library.kmalloc(amount_len);
+            let release = library.import(Box::new(
+                U128ShiftRightStatic::<{ emission::POOL_RELEASE_SHIFT as u8 }>,
+            ));
+            let burn_of_counts = library.import(Box::new(BurnOfCounts));
+            let u128_safe_add = library.import(Box::new(U128SafeAdd));
+            let u128_lt = library.import(Box::new(U128Lt));
+            (
+                burn_prev_alloc,
+                pool_prev_alloc,
+                release,
+                burn_of_counts,
+                u128_safe_add,
+                u128_lt,
+            )
+        });
 
         let read_digest = triton_asm!(addi {Digest::LEN - 1} read_mem {Digest::LEN} pop 1);
 
@@ -1291,8 +1494,10 @@ impl TritonProgram for PredecessorIsValid {
                 push {Self::input_len() + 1} eq
                 // _ *claim[i]_si num_claims i program_matches *input input_size_matches
 
+                // Baryon: the output of this program's claims, which is
+                // longer in the variant that tracks the emission pool.
                 dup 5 addi 1 {&field_with_size!(Claim::output)}
-                push {Self::output_len() + 1} eq
+                push {self.output_len() + 1} eq
                 place 1 pop 1 mul
                 // _ *claim[i]_si num_claims i program_matches *input size_matches
 
@@ -1461,6 +1666,187 @@ impl TritonProgram for PredecessorIsValid {
         );
 
         let amount_size = NativeCurrencyAmount::static_length().unwrap();
+
+        // Baryon: the rules of the Baryon emission (docs/design/emission.md,
+        // 4.3), in the variant that tracks the emission pool. Every piece is
+        // empty in the other programs.
+        //
+        // Pushes an amount such that the stack holds it as `[amount]`, the
+        // way `read_mem` leaves an amount it reads from memory.
+        let push_amount = |amount: NativeCurrencyAmount| {
+            amount
+                .encode()
+                .into_iter()
+                .rev()
+                .flat_map(|limb| triton_asm!(push { limb }))
+                .collect::<Vec<_>>()
+        };
+        // The emission pool's words follow the lustration status in the PoW
+        // field: they are its first path's last digest but the first word.
+        // BEFORE: _ *w
+        // AFTER:  _ *prev_emission_pool
+        let prev_emission_pool = triton_asm!(
+            {&prev_block_header} {&field!(BlockHeader::pow)} {&field!(BlockPow::path_a)}
+            addi {Digest::LEN * (POW_MEMORY_TREE_HEIGHT - 2) + lustration_status_size}
+        );
+        let block_burn_prev = "predecessor_is_valid_block_burn_prev".to_string();
+        let emission_pool_prev = "predecessor_is_valid_emission_pool_prev".to_string();
+        let (
+            burn_and_reward_prev,
+            emission_pool_encoding_prev,
+            emission_pool_prev_call,
+            write_emission_pool,
+            emission_code,
+        ) = match &emission_memory_and_snippets {
+            None => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            Some((
+                burn_prev_alloc,
+                pool_prev_alloc,
+                release,
+                burn_of_counts,
+                u128_safe_add,
+                u128_lt,
+            )) => {
+                let read_burn_prev = triton_asm!(
+                    push {burn_prev_alloc.read_address()} read_mem {amount_size} pop 1
+                );
+                let read_pool_prev = triton_asm!(
+                    push {pool_prev_alloc.read_address()} read_mem {amount_size} pop 1
+                );
+
+                // The burn of the previous block, from the public counts of
+                // its transaction (docs/design/emission.md, 2.1), none for a
+                // genesis parent; see [`BurnOfCounts`], which crashes on
+                // counts or a weight beyond a u32. Keeps the burn for the
+                // pool rule.
+                let block_burn_prev_code = triton_asm!(
+                    // BEFORE: _ *w
+                    // AFTER:  _ [burn]
+                    {block_burn_prev}:
+                        {&prev_block_txk}
+                        // _ *txk
+
+                        dup 0 {&field!(TransactionKernel::inputs)} read_mem 1 pop 1
+                        dup 1 {&field!(TransactionKernel::outputs)} read_mem 1 pop 1
+                        pick 2 {&field_with_size!(TransactionKernel::announcements)}
+                        pick 1 pop 1
+                        // _ num_inputs num_outputs announcements_size
+
+                        push {prev_block_is_genesis_alloc.read_address()} read_mem 1 pop 1
+                        push 0 eq
+                        // _ num_inputs num_outputs announcements_size counts_burn
+
+                        call {burn_of_counts}
+                        // _ [burn]
+
+                        dup 3 dup 3 dup 3 dup 3
+                        push {burn_prev_alloc.write_address()} write_mem {amount_size} pop 1
+                        // _ [burn]
+
+                        return
+                );
+
+                // The previous block's emission pool `P_N` against its
+                // predecessor's `P_(N-1)`, which the previous block's claim
+                // carries, in the order of the native rule 2.z: the coinbase
+                // is at most the subsidy plus `P_(N-1) >> 18`, the pool is
+                // `P_(N-1) + H + B - C`, and it is at most the cap. Rule 2.h
+                // has asserted that the coinbase, if any, is a non-negative
+                // amount.
+                let emission_pool_prev_code = triton_asm!(
+                    // BEFORE: _ *w [prev_block_hash] *prev_claim_output
+                    // AFTER:  _ *w [prev_block_hash] *prev_claim_output
+                    {emission_pool_prev}:
+                        // The coinbase, zero if there is none.
+                        dup 6 {&prev_block_txk} {&field!(TransactionKernel::coinbase)}
+                        dup 0 read_mem 1 pop 1 push 0 eq push 0 eq
+                        pick 1 addi {amount_size} read_mem {amount_size} pop 1
+                        {&vec![triton_asm!(pick 3 dup 4 mul); amount_size].concat()}
+                        pick {amount_size} pop 1
+                        // _ *w [prev_block_hash] *prev_claim_output [coinbase]
+
+                        dup 4 addi {Self::output_emission_pool_offset() + amount_size}
+                        read_mem {amount_size} pop 1
+                        // _ *w [prev_block_hash] *prev_claim_output [coinbase] [prev_prev_pool]
+
+                        push {prev_epoch_alloc.read_address()} read_mem 1 pop 1
+                        dup 15 {&read_prev_block_height}
+                        call {block_subsidy}
+                        // _ *w [prev_block_hash] *prev_claim_output [coinbase] [prev_prev_pool] [subsidy]
+
+                        dup 7 dup 7 dup 7 dup 7 call {release}
+                        dup 7 dup 7 dup 7 dup 7 call {u128_safe_add}
+                        // _ *w [prev_block_hash] *prev_claim_output [coinbase] [prev_prev_pool] [subsidy] [max_coinbase]
+
+                        // 2.g)
+                        dup 15 dup 15 dup 15 dup 15 dup 7 dup 7 dup 7 dup 7
+                        call {u128_lt}
+                        push 0 eq assert error_id {BlockValidationRule::CoinbaseTooBig.error_id()}
+                        pop {amount_size}
+                        // _ *w [prev_block_hash] *prev_claim_output [coinbase] [prev_prev_pool] [subsidy]
+
+                        call {u128_safe_add}
+                        {&read_burn_prev}
+                        call {u128_safe_add}
+                        call {u128_sub}
+                        // _ *w [prev_block_hash] *prev_claim_output [prev_prev_pool + subsidy + burn - coinbase]
+
+                        {&read_pool_prev}
+                        {&DataType::U128.compare()}
+                        assert error_id {BlockValidationRule::EmissionPoolMismatch.error_id()}
+                        // _ *w [prev_block_hash] *prev_claim_output
+
+                        {&read_pool_prev}
+                        {&push_amount(NativeCurrencyAmount::from_nau(emission::BARYON_EMISSION_CAP_NAU))}
+                        call {u128_lt}
+                        push 0 eq assert error_id {BlockValidationRule::EmissionPoolAboveCap.error_id()}
+                        // _ *w [prev_block_hash] *prev_claim_output
+
+                        return
+                );
+
+                (
+                    // The fee must cover the burn, and the guesser gets the
+                    // rest.
+                    // BEFORE: _ *w [prev_block_hash] *header [prev_block_hash] [fee]
+                    // AFTER:  _ *w [prev_block_hash] *header [prev_block_hash] [fee - burn]
+                    triton_asm!(
+                        dup 15 call {block_burn_prev}
+                        dup 3 dup 3 dup 3 dup 3 dup 11 dup 11 dup 11 dup 11
+                        call {i128_lt}
+                        push 0 eq assert error_id {BlockValidationRule::BurnNotCovered.error_id()}
+                        pick 7 pick 7 pick 7 pick 7
+                        call {u128_sub}
+                    ),
+                    // The pool parses when each of its words is a u32 and the
+                    // top one has no sign bit, which is what the native
+                    // decoder asks. Keeps it for the pool rule and the claim's
+                    // output.
+                    // BEFORE: _ *w
+                    // AFTER:  _ *w
+                    triton_asm!(
+                        dup 0 {&prev_emission_pool}
+                        addi {amount_size - 1} read_mem {amount_size} pop 1
+                        {&vec![triton_asm!(
+                            dup 0 split pop 1 push 0 eq
+                            assert error_id {BlockValidationRule::BadEmissionPoolEncoding.error_id()}
+                            place {amount_size - 1}
+                        ); amount_size].concat()}
+                        dup {amount_size - 1} push {1_u64 << 31} swap 1 lt
+                        assert error_id {BlockValidationRule::BadEmissionPoolEncoding.error_id()}
+                        push {pool_prev_alloc.write_address()} write_mem {amount_size} pop 1
+                    ),
+                    triton_asm!(call { emission_pool_prev }),
+                    // BEFORE: _ [next_block_body_mh]
+                    // AFTER:  _ [next_block_body_mh]
+                    triton_asm!(
+                        {&read_pool_prev}
+                        write_io {amount_size}
+                    ),
+                    [block_burn_prev_code, emission_pool_prev_code].concat(),
+                )
+            }
+        };
 
         // The previous block's transaction must be built on the mutator set
         // after its predecessor, which the previous block's copy of this
@@ -1698,6 +2084,9 @@ impl TritonProgram for PredecessorIsValid {
         // The mutator set after the previous block: its body's accumulator
         // with the addition records of its guesser reward added. The hash is
         // stored for the claim's output.
+        //
+        // Baryon: in the variant that tracks the emission pool, the reward is
+        // the fee less the burn, which the fee must cover.
         // BEFORE: _ *w [prev_block_hash]
         // AFTER:  _ *w [prev_block_hash]
         let mutator_set_after_prev_block = triton_asm!(
@@ -1708,6 +2097,9 @@ impl TritonProgram for PredecessorIsValid {
             dup 11 {&prev_block_txk} {&field!(TransactionKernel::fee)}
             addi {amount_size - 1} read_mem {amount_size} pop 1
             // _ *w [prev_block_hash] *header [prev_block_hash] [fee]
+
+            {&burn_and_reward_prev}
+            // _ *w [prev_block_hash] *header [prev_block_hash] [reward]
 
             call {guesser_fee_addition_records}
             // _ *w [prev_block_hash] *records
@@ -1750,9 +2142,11 @@ impl TritonProgram for PredecessorIsValid {
                 return
         );
 
+        // Baryon: not in the variant that tracks the emission pool, which
+        // bounds the coinbase in `emission_pool_prev`.
         let coinbase_is_within_subsidy =
             "predecessor_is_valid_coinbase_is_within_subsidy".to_string();
-        let coinbase_is_within_subsidy_code = triton_asm!(
+        let mut coinbase_is_within_subsidy_code = triton_asm!(
             // BEFORE: _ *w [prev_block_hash] *coinbase
             // AFTER:  _ *w [prev_block_hash] *coinbase
             {coinbase_is_within_subsidy}:
@@ -1775,6 +2169,9 @@ impl TritonProgram for PredecessorIsValid {
 
                 return
         );
+        if self.tracks_emission_pool {
+            coinbase_is_within_subsidy_code = Vec::new();
+        }
 
         // A retirement announcement is three words: the two flag words and the
         // retirement timestamp. The announcement's words follow its size
@@ -1882,19 +2279,26 @@ impl TritonProgram for PredecessorIsValid {
             // _ *w [prev_block_hash]
         );
 
+        // Baryon: empty in the variant that tracks the emission pool, whose
+        // bound needs the pool of the previous block's predecessor; see
+        // `emission_pool_prev`.
         // BEFORE: _ *w [prev_block_hash]
         // AFTER:  _ *w [prev_block_hash]
-        let rule_2g_prev = triton_asm!(
-            dup 5 {&prev_block_txk} {&field!(TransactionKernel::coinbase)}
-            // _ *w [prev_block_hash] *coinbase
+        let rule_2g_prev = if self.tracks_emission_pool {
+            Vec::new()
+        } else {
+            triton_asm!(
+                dup 5 {&prev_block_txk} {&field!(TransactionKernel::coinbase)}
+                // _ *w [prev_block_hash] *coinbase
 
-            dup 0 read_mem 1 pop 1
-            // _ *w [prev_block_hash] *coinbase coinbase_is_some
+                dup 0 read_mem 1 pop 1
+                // _ *w [prev_block_hash] *coinbase coinbase_is_some
 
-            skiz call {coinbase_is_within_subsidy}
-            pop 1
-            // _ *w [prev_block_hash]
-        );
+                skiz call {coinbase_is_within_subsidy}
+                pop 1
+                // _ *w [prev_block_hash]
+            )
+        };
 
         // BEFORE: _ *w [prev_block_hash]
         // AFTER:  _ *w [prev_block_hash]
@@ -2275,6 +2679,10 @@ impl TritonProgram for PredecessorIsValid {
                 push 0 eq skiz call {lustration_update_prev}
                 // _ *w [prev_block_hash] *prev_claim_output
 
+                // Baryon: the pool rule, in the variant that tracks it.
+                {&emission_pool_prev_call}
+                // _ *w [prev_block_hash] *prev_claim_output
+
                 pop 1
                 // _ *w [prev_block_hash]
 
@@ -2362,6 +2770,27 @@ impl TritonProgram for PredecessorIsValid {
             .flat_map(|&limb| triton_asm!(push { limb }))
             .collect::<Vec<_>>();
 
+        // Baryon: upstream's proof-of-work rule, the previous block's hash
+        // against the target of its difficulty. Empty in the variant for
+        // networks whose work is RandomX. Leaves the stack as it finds it, so
+        // nothing else moves when it is left out.
+        // BEFORE: _ *w [prev_block_hash]
+        // AFTER:  _ *w [prev_block_hash]
+        let prev_block_meets_threshold = match &meets_threshold {
+            Some(meets_threshold) => triton_asm!(
+                dup 5 {&read_prev_block_difficulty}
+                // _ *w [prev_block_hash] [difficulty]
+
+                dup 9 dup 9 dup 9 dup 9 dup 9
+                // _ *w [prev_block_hash] [difficulty] [prev_block_hash]
+
+                call {meets_threshold}
+                assert error_id {PowValidationError::ThresholdNotMet.error_id()}
+                // _ *w [prev_block_hash]
+            ),
+            None => Vec::new(),
+        };
+
         // BEFORE: _ *w [prev_block_hash]
         // AFTER:  _ *w [prev_block_hash]
         let prev_block_pow = triton_asm!(
@@ -2377,18 +2806,13 @@ impl TritonProgram for PredecessorIsValid {
                 push 0 eq assert error_id {PowValidationError::ThresholdNotMet.error_id()}
                 // _ *w [prev_block_hash]
 
-                dup 5 {&read_prev_block_difficulty}
-                // _ *w [prev_block_hash] [difficulty]
-
-                dup 9 dup 9 dup 9 dup 9 dup 9
-                // _ *w [prev_block_hash] [difficulty] [prev_block_hash]
-
-                call {meets_threshold}
-                assert error_id {PowValidationError::ThresholdNotMet.error_id()}
+                {&prev_block_meets_threshold}
                 // _ *w [prev_block_hash]
         );
 
         // The status parses when each of its words is a u32.
+        //
+        // Baryon: so must the emission pool, in the variant that tracks it.
         // BEFORE: _ *w
         // AFTER:  _ *w
         let rule_2m_prev = triton_asm!(
@@ -2403,6 +2827,9 @@ impl TritonProgram for PredecessorIsValid {
             // _ *w [prev_lustration_status]
 
             pop {Digest::LEN} pop {lustration_status_size - Digest::LEN}
+            // _ *w
+
+            {&emission_pool_encoding_prev}
             // _ *w
         );
 
@@ -2646,6 +3073,10 @@ impl TritonProgram for PredecessorIsValid {
         // timestamp, cumulative proof-of-work and difficulty, the hash of
         // the mutator set after it, the proof of work since activation, and
         // the hash of the latest block below activation.
+        //
+        // Baryon: then, in the variant that tracks the emission pool, the
+        // previous block's pool, which rule 2.m has kept for every previous
+        // block, genesis included.
         // BEFORE: _ [next_block_body_mh] *w [prev_block_hash]
         // AFTER:  _ [next_block_body_mh]
         let write_output = triton_asm!(
@@ -2673,6 +3104,9 @@ impl TritonProgram for PredecessorIsValid {
             push {activation_parent_alloc.read_address()}
             read_mem {Digest::LEN} pop 1
             write_io {Digest::LEN}
+            // _ [next_block_body_mh]
+
+            {&write_emission_pool}
             // _ [next_block_body_mh]
         );
 
@@ -2883,6 +3317,7 @@ impl TritonProgram for PredecessorIsValid {
             {&rule_2l_prev_code}
             {&rule_2s_prev_code}
             {&write_output_code}
+            {&emission_code}
             {&library.all_imports()}
         );
 
@@ -2890,16 +3325,16 @@ impl TritonProgram for PredecessorIsValid {
     }
 
     fn hash(&self) -> Digest {
-        static VERIFYING: OnceLock<Digest> = OnceLock::new();
-        static SKIPPING: OnceLock<Digest> = OnceLock::new();
+        // One cell per combination of the compile-time flags, each a program
+        // of its own. Baryon: the two flags after the first one are the
+        // Baryon variant's.
+        static DIGESTS: [OnceLock<Digest>; 8] = [const { OnceLock::new() }; 8];
 
-        let cache = if self.verifies_prev_block_proof {
-            &VERIFYING
-        } else {
-            &SKIPPING
-        };
+        let index = usize::from(self.verifies_prev_block_proof)
+            | usize::from(self.asserts_prev_block_work) << 1
+            | usize::from(self.tracks_emission_pool) << 2;
 
-        *cache.get_or_init(|| self.program().hash())
+        *DIGESTS[index].get_or_init(|| self.program().hash())
     }
 }
 
@@ -2961,6 +3396,13 @@ mod tests {
     use crate::transaction::transaction_kernel::TransactionKernelModifier;
     use crate::transaction::transparent_input::TransparentInput;
     use crate::transaction::validity::neptune_proof::Proof as NeptuneProof;
+
+    /// Baryon: the network of the fixture blocks these tests build. They are
+    /// upstream's blocks; their weights are below the free weight of the
+    /// Baryon burn, so they burn nothing and a Baryon network computes the
+    /// same mutator sets after them, which the Baryon variant's tests
+    /// (`baryon.rs`) rely on when they reuse these fixtures, and check.
+    const FIXTURE_NETWORK: Network = Network::Main;
 
     #[test]
     fn sign_test_refuses_non_canonical_limbs() {
@@ -3075,7 +3517,9 @@ mod tests {
 
                 let difficulty = witness.prev_block_header.difficulty;
                 assert!(difficulty >= Difficulty::MINIMUM);
-                assert!(prev_block_hash <= difficulty.target());
+                if self.asserts_prev_block_work {
+                    assert!(prev_block_hash <= difficulty.target());
+                }
 
                 // 1.b)
                 assert!(witness.prev_block_appendix.len() <= MAX_NUM_CLAIMS);
@@ -3107,9 +3551,17 @@ mod tests {
                     .about_version(version);
                 assert!(witness.prev_block_appendix.contains(&transaction_claim));
 
-                // 2.g)
-                if let Some(coinbase) = prev_transaction_kernel.coinbase {
-                    assert!(coinbase <= prev_epoch.block_subsidy(witness.prev_block_header.height));
+                // 2.g) Baryon: the variant that tracks the emission pool
+                // bounds the coinbase with the pool rule, below.
+                let coinbase_bounded_here = !self.tracks_emission_pool;
+                if let Some(coinbase) = prev_transaction_kernel
+                    .coinbase
+                    .filter(|_| coinbase_bounded_here)
+                {
+                    let height = witness.prev_block_header.height;
+                    let subsidy =
+                        prev_epoch.block_subsidy_with_offset(height, self.generation_offset());
+                    assert!(coinbase <= subsidy);
                 }
 
                 // 2.h)
@@ -3143,12 +3595,52 @@ mod tests {
                     !prev_transaction_kernel.retires_before(witness.prev_block_header.timestamp)
                 );
             }
+
+            // 2.y) Baryon: in the variant that tracks the emission pool, the
+            // fee must cover the burn of the previous block's weight, none for
+            // a genesis parent, and the guesser gets the rest. Each count and
+            // the weight must be u32s.
+            let prev_burn = if self.tracks_emission_pool {
+                let num_inputs = u32::try_from(prev_transaction_kernel.inputs.len()).unwrap();
+                let num_outputs = u32::try_from(prev_transaction_kernel.outputs.len()).unwrap();
+                let announcements_size =
+                    u32::try_from(prev_transaction_kernel.announcements.encode().len()).unwrap();
+                let weight = u32::try_from(
+                    u64::from(num_inputs) * emission::BURN_WORDS_PER_INPUT
+                        + u64::from(num_outputs) * emission::BURN_WORDS_PER_OUTPUT
+                        + u64::from(announcements_size),
+                )
+                .unwrap();
+                let burned_words = if prev_block_is_genesis {
+                    0
+                } else {
+                    u64::from(weight).saturating_sub(emission::BURN_FREE_WORDS)
+                };
+                let burn = u128::from(burned_words)
+                    .checked_mul(u128::try_from(emission::BURN_NAU_PER_WORD).unwrap())
+                    .unwrap();
+                let burn = NativeCurrencyAmount::from_nau(i128::try_from(burn).unwrap());
+                assert!(prev_transaction_kernel.fee >= burn);
+                burn
+            } else {
+                NativeCurrencyAmount::zero()
+            };
+
             // 2.m)
             let prev_lustration_status = witness
                 .prev_block_header
                 .pow
                 .lustration_status()
                 .expect("previous block's header must carry a lustration status");
+
+            // 2.m) Baryon: and its emission pool, in the variant that tracks it.
+            let prev_emission_pool = self.tracks_emission_pool.then(|| {
+                witness
+                    .prev_block_header
+                    .pow
+                    .emission_pool()
+                    .expect("previous block's header must carry an emission pool")
+            });
 
             // The header rules, for the previous block. Its predecessor's
             // values come from the previous block's copy of the claim for this
@@ -3164,7 +3656,7 @@ mod tests {
                     .prev_block_appendix
                     .iter()
                     .find(|claim| {
-                        Self::is_own_claim_about(
+                        self.is_own_claim_about(
                             own_program_digest,
                             claim,
                             prev_block_body_mh,
@@ -3400,6 +3892,40 @@ mod tests {
                     assert_eq!(expected_counter, prev_lustration_status.counter);
                 }
 
+                // 2.g, 2.z) Baryon: in the variant that tracks the emission
+                // pool, the previous block's pool follows from its
+                // predecessor's, which the previous block's claim carries, in
+                // the u128 arithmetic of the program: the coinbase is at most
+                // the subsidy plus the release, the pool is the predecessor's
+                // plus the subsidy and the burn, less the coinbase, and it is
+                // at most the cap.
+                if let Some(pool) = prev_emission_pool {
+                    let amount_len = NativeCurrencyAmount::static_length().unwrap();
+                    let offset = Self::output_emission_pool_offset();
+                    let prev_prev_pool =
+                        *u128::decode(&parent_claim.output[offset..offset + amount_len]).unwrap();
+                    let as_u128 = |amount: NativeCurrencyAmount| u128::try_from(amount.to_nau());
+                    let subsidy = as_u128(
+                        prev_epoch
+                            .block_subsidy_with_offset(prev_block_height, self.generation_offset()),
+                    )
+                    .unwrap();
+                    let coinbase =
+                        as_u128(prev_transaction_kernel.coinbase.unwrap_or_default()).unwrap();
+                    let release = prev_prev_pool >> emission::POOL_RELEASE_SHIFT;
+                    assert!(coinbase <= subsidy.checked_add(release).unwrap());
+                    let expected_pool = prev_prev_pool
+                        .checked_add(subsidy)
+                        .unwrap()
+                        .checked_add(as_u128(prev_burn).unwrap())
+                        .unwrap()
+                        .checked_sub(coinbase)
+                        .unwrap();
+                    let pool = as_u128(pool).unwrap();
+                    assert_eq!(expected_pool, pool);
+                    assert!(pool <= u128::try_from(emission::BARYON_EMISSION_CAP_NAU).unwrap());
+                }
+
                 // 2.s)
                 assert!(prev_lustration_status.counter <= prev_epoch.lustration_counter_initial);
             }
@@ -3422,15 +3948,29 @@ mod tests {
             );
             let mut mutator_set_after_prev_block =
                 witness.prev_block_body.mutator_set_accumulator.clone();
+            // The reward as the program computes it: the fee, which 2.i has
+            // checked, less the burn, which 2.y has checked it covers (Baryon:
+            // no burn outside the variant that tracks the emission pool).
+            let prev_reward = witness
+                .prev_block_body
+                .transaction_kernel
+                .fee
+                .checked_sub(&prev_burn)
+                .unwrap();
             for addition_record in prev_block_kernel
-                .guesser_fee_addition_records(prev_block_hash)
-                .unwrap()
+                .guesser_fee_addition_records_for_reward(prev_block_hash, prev_reward)
             {
                 mutator_set_after_prev_block.add(&addition_record);
             }
             tasm::tasmlib_io_write_to_stdout___digest(mutator_set_after_prev_block.hash());
             tasm::tasmlib_io_write_to_stdout___encoding(work_since_activation);
             tasm::tasmlib_io_write_to_stdout___digest(activation_parent_hash);
+
+            // Baryon: the previous block's pool, in the variant that tracks
+            // it.
+            if let Some(pool) = prev_emission_pool {
+                tasm::tasmlib_io_write_to_stdout___encoding(pool);
+            }
         }
     }
 
@@ -3494,6 +4034,17 @@ mod tests {
         fn skipping_proof_verification() -> Self {
             Self {
                 verifies_prev_block_proof: false,
+                asserts_prev_block_work: true,
+                tracks_emission_pool: false,
+            }
+        }
+
+        /// As [`Self::skipping_proof_verification`], for the variant of the
+        /// program whose claim this network's blocks carry.
+        fn skipping_for(network: Network) -> Self {
+            Self {
+                verifies_prev_block_proof: false,
+                ..Self::for_network(network)
             }
         }
     }
@@ -3656,7 +4207,11 @@ mod tests {
     /// serves a previous block below the activation height.
     fn transaction_mutator_set(block: &Block) -> MutatorSetAccumulator {
         predecessor_of(block)
-            .and_then(|predecessor| predecessor.mutator_set_accumulator_after().ok())
+            .and_then(|predecessor| {
+                predecessor
+                    .mutator_set_accumulator_after(FIXTURE_NETWORK)
+                    .ok()
+            })
             .unwrap_or_default()
     }
 
@@ -3761,7 +4316,9 @@ mod tests {
     /// built the block on a known predecessor its transaction applies to.
     fn swbf_update_claim(header: &BlockHeader, body: &BlockBody) -> Option<Claim> {
         let predecessor = predecessor_by_hash(header.prev_block_digest)?;
-        let mutator_set = predecessor.mutator_set_accumulator_after().ok()?;
+        let mutator_set = predecessor
+            .mutator_set_accumulator_after(FIXTURE_NETWORK)
+            .ok()?;
         let inputs = &body.transaction_kernel.inputs;
         let unpacked = RemovalRecordList::try_unpack(inputs.clone(), true).ok()?;
         if !unpacked.iter().all(|record| mutator_set.can_remove(record)) {
@@ -3801,7 +4358,7 @@ mod tests {
         let network = Network::Main;
         KnowsMutatorSet::claim(
             parent.hash(),
-            &parent.mutator_set_accumulator_after().unwrap(),
+            &parent.mutator_set_accumulator_after(network).unwrap(),
             ConsensusRuleSet::knows_mutator_set_activation_height(network),
             ConsensusRuleSet::infer_from(network, height),
         )
@@ -3884,7 +4441,10 @@ mod tests {
     /// The hash of the mutator set after the block, which a transaction in
     /// its successor must be built on.
     fn mutator_set_hash_after(block: &Block) -> Digest {
-        block.mutator_set_accumulator_after().unwrap().hash()
+        block
+            .mutator_set_accumulator_after(FIXTURE_NETWORK)
+            .unwrap()
+            .hash()
     }
 
     /// The mutator set after the block with this transaction on the mutator
@@ -3894,7 +4454,9 @@ mod tests {
         prev_block: &Block,
         transaction_kernel: &TransactionKernel,
     ) -> Option<MutatorSetAccumulator> {
-        let mut mutator_set = prev_block.mutator_set_accumulator_after().ok()?;
+        let mut mutator_set = prev_block
+            .mutator_set_accumulator_after(FIXTURE_NETWORK)
+            .ok()?;
         let inputs = RemovalRecordList::try_unpack(transaction_kernel.inputs.clone(), true).ok()?;
         MutatorSetUpdate::new(inputs, transaction_kernel.outputs.clone())
             .apply_to_accumulator(&mut mutator_set)
@@ -3999,7 +4561,21 @@ mod tests {
             fixture_genesis().hash(),
             epochs,
             ConsensusRuleSet::HardforkDelta,
+            fixture_network_of(program),
         )
+    }
+
+    /// Baryon: the network under whose emission the native code describes
+    /// the fixture blocks for this program: the fixtures' own, or for the
+    /// variant that tracks the emission pool a Baryon network, whose claims
+    /// carry the pool. On the fixture blocks, whose weights are below the
+    /// burn's free weight, the two compute the same mutator sets.
+    fn fixture_network_of(program: &PredecessorIsValid) -> Network {
+        if program.tracks_emission_pool {
+            Network::BaryonTestnetMock
+        } else {
+            FIXTURE_NETWORK
+        }
     }
 
     /// The genesis block the fixture chains name.
@@ -4260,7 +4836,9 @@ mod tests {
                 let split = inputs.len() / 2;
                 let leaves = CorrectSwbfUpdateWitness::segments(
                     inputs,
-                    &predecessor.mutator_set_accumulator_after().unwrap(),
+                    &predecessor
+                        .mutator_set_accumulator_after(FIXTURE_NETWORK)
+                        .unwrap(),
                     &[split, inputs.len() - split],
                 )
                 .into_iter()
@@ -4344,7 +4922,9 @@ mod tests {
             coinbase: NativeCurrencyAmount,
             timestamp: Timestamp,
         ) -> BlockTransaction {
-            let mutator_set = parent.mutator_set_accumulator_after().unwrap();
+            let mutator_set = parent
+                .mutator_set_accumulator_after(FIXTURE_NETWORK)
+                .unwrap();
             let primitive_witness = |num_outputs, coinbase| {
                 PrimitiveWitness::arbitrary_given_mutator_set_accumulator_and_inputs(
                     num_outputs,
@@ -4472,7 +5052,7 @@ mod tests {
         fn chain_through_two_speedup_epochs_halves_the_subsidy_twice() {
             let epochs = EpochTable::new(&two_speedups());
             let program = PredecessorIsValid::new();
-            let subsidy = Block::block_subsidy(activation_height());
+            let subsidy = Block::block_subsidy(Network::Main, activation_height());
 
             // Each block pays its epoch's subsidy: the original at activation,
             // half of it from the next block, a quarter from the one after.
@@ -4502,7 +5082,7 @@ mod tests {
             let epochs = two_speedups();
             let table = |num_started: usize| EpochTable::new(&epochs[..num_started]);
             let program = PredecessorIsValid::new();
-            let subsidy = Block::block_subsidy(activation_height());
+            let subsidy = Block::block_subsidy(Network::Main, activation_height());
 
             // Each block's claim holds the epochs that have started by its
             // height, and its successor's table extends it by the next.
@@ -6530,7 +7110,8 @@ ones):
             let epochs = epochs();
             let work_of = |prev_block: &Block, next_body: &BlockBody, next_header: &BlockHeader| {
                 let claim = own_claim(&skipping(), prev_block, next_body, next_header);
-                PredecessorIsValid::parse_output(&claim.output)
+                skipping()
+                    .parse_output(&claim.output)
                     .unwrap()
                     .work_since_activation
             };
@@ -6607,7 +7188,8 @@ ones):
             let activation_parent_of =
                 |prev_block: &Block, next_body: &BlockBody, next_header: &BlockHeader| {
                     let claim = own_claim(&skipping(), prev_block, next_body, next_header);
-                    PredecessorIsValid::parse_output(&claim.output)
+                    skipping()
+                        .parse_output(&claim.output)
                         .unwrap()
                         .activation_parent_hash
                 };
@@ -7034,7 +7616,8 @@ ones):
                 4 * BLOCKS_PER_GENERATION,
                 (1 << 32) + 7,
             ];
-            let subsidies = heights.map(|height| Block::block_subsidy(height.into()));
+            let subsidies =
+                heights.map(|height| Block::block_subsidy(Network::Main, height.into()));
             assert!(subsidies[0] > subsidies[1]);
             assert!(subsidies[1] > subsidies[2]);
             assert!(subsidies[3].is_zero());
@@ -7074,7 +7657,7 @@ ones):
                 ..activation_epoch()
             };
             let halved = EpochTable::new(&[activation_epoch(), speedup]);
-            let subsidy = Block::block_subsidy(height.into());
+            let subsidy = Block::block_subsidy(Network::Main, height.into());
             let kernel_with_coinbase = |coinbase| {
                 TransactionKernelModifier::default()
                     .coinbase(Some(coinbase))
@@ -7151,7 +7734,7 @@ ones):
         fn fixture_swbf_claim_over(log2_padded_heights: [u32; 2]) -> Claim {
             let (kernel, _) = transaction_kernel_and_proof();
             let mutator_set = fixture_grandparent()
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(FIXTURE_NETWORK)
                 .unwrap();
             claim_over_halves(&kernel.inputs, &mutator_set, log2_padded_heights)
         }
@@ -7223,7 +7806,7 @@ ones):
         fn prev_block_with_a_leaf_as_swbf_root_fails() {
             let (kernel, _) = transaction_kernel_and_proof();
             let mutator_set = fixture_grandparent()
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(FIXTURE_NETWORK)
                 .unwrap();
             let claim = CorrectSwbfUpdate::claim(&kernel.inputs, &mutator_set);
             let (prev_block, next_body, next_header) = prev_block_with_swbf_claim(Some(claim));
@@ -7503,7 +8086,7 @@ ones):
         #[test]
         fn fixture_transaction_adds_to_the_aocl() {
             let before = fixture_grandparent()
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(FIXTURE_NETWORK)
                 .unwrap();
             let after = fixture_mutator_set_after_transaction();
             assert!(after.aocl.num_leafs() > before.aocl.num_leafs());
@@ -7517,7 +8100,7 @@ ones):
         fn inputs_with_record_in_the_window() -> Vec<RemovalRecord> {
             let (kernel, _) = transaction_kernel_and_proof();
             let mutator_set = fixture_grandparent()
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(FIXTURE_NETWORK)
                 .unwrap();
             let window_start =
                 u128::from(mutator_set.swbf_inactive.num_leafs()) << CHUNK_SIZE.ilog2();
@@ -7544,7 +8127,9 @@ ones):
                 .inputs(inputs_with_record_in_the_window())
                 .modify(kernel.clone());
             let grandparent = fixture_grandparent();
-            let before = grandparent.mutator_set_accumulator_after().unwrap();
+            let before = grandparent
+                .mutator_set_accumulator_after(FIXTURE_NETWORK)
+                .unwrap();
             let after = mutator_set_after_transaction(&grandparent, &transaction_kernel).unwrap();
             assert_eq!(
                 before.swbf_active.sbf.len() + NUM_TRIALS as usize,
@@ -7637,7 +8222,9 @@ ones):
                 .outputs(outputs)
                 .modify(kernel.clone());
             let grandparent = fixture_grandparent();
-            let before = grandparent.mutator_set_accumulator_after().unwrap();
+            let before = grandparent
+                .mutator_set_accumulator_after(FIXTURE_NETWORK)
+                .unwrap();
             let after = mutator_set_after_transaction(&grandparent, &transaction_kernel).unwrap();
             assert!(
                 after.swbf_inactive.num_leafs() > before.swbf_inactive.num_leafs(),
@@ -7707,17 +8294,17 @@ ones):
             let claim = own_claim(&skipping(), &prev_block, &next_body, &next_header);
             let offset = PredecessorIsValid::output_mutator_set_offset();
             let work_offset = PredecessorIsValid::output_work_since_activation_offset();
-            assert_eq!(PredecessorIsValid::output_len(), claim.output.len());
+            assert_eq!(skipping().output_len(), claim.output.len());
             assert_eq!(
                 prev_block
-                    .mutator_set_accumulator_after()
+                    .mutator_set_accumulator_after(FIXTURE_NETWORK)
                     .unwrap()
                     .hash()
                     .values(),
                 claim.output[offset..work_offset]
             );
 
-            let parsed = PredecessorIsValid::parse_output(&claim.output).unwrap();
+            let parsed = skipping().parse_output(&claim.output).unwrap();
             assert_eq!(prev_block.hash(), parsed.hash);
             assert_eq!(
                 prev_block.header().pow.lustration_status().ok(),
@@ -7730,14 +8317,17 @@ ones):
             );
             assert_eq!(prev_block.header().difficulty, parsed.difficulty);
             assert_eq!(
-                prev_block.mutator_set_accumulator_after().unwrap().hash(),
+                prev_block
+                    .mutator_set_accumulator_after(FIXTURE_NETWORK)
+                    .unwrap()
+                    .hash(),
                 parsed.mutator_set_hash
             );
             assert_eq!(
                 prev_block.header().prev_block_digest,
                 parsed.activation_parent_hash
             );
-            assert!(PredecessorIsValid::parse_output(&claim.output[1..]).is_none());
+            assert!(skipping().parse_output(&claim.output[1..]).is_none());
         }
 
         #[test]
@@ -8040,6 +8630,9 @@ ones):
             );
         }
     }
+
+    // Baryon: the tests of the variant for networks whose work is RandomX.
+    mod baryon;
 
     test_program_snapshot!(
         PredecessorIsValid::new(),

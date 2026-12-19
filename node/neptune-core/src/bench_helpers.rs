@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the mutator set after a
+// block takes the network (docs/design/emission.md, 2.3).
+
 use std::env;
 use std::path::Path;
 use std::path::PathBuf;
@@ -96,7 +99,7 @@ pub fn extract_expected_utxos<'a>(
 }
 
 pub fn next_block_empty(parent: &Block, timestamp: Timestamp, network: Network) -> Block {
-    let msa = parent.mutator_set_accumulator_after().unwrap();
+    let msa = parent.mutator_set_accumulator_after(network).unwrap();
     let nop = TransactionDetails::nop(msa, timestamp, network);
 
     block_from_tx_kernel(parent, network, nop.transaction_kernel())
@@ -129,7 +132,9 @@ pub async fn next_block_incoming_utxos(
         .sum::<NativeCurrencyAmount>()
         + fee;
 
-    let msa = parent.mutator_set_accumulator_after().unwrap();
+    let msa = parent
+        .mutator_set_accumulator_after(sender.cli().network)
+        .unwrap();
     let wallet_status = sender.get_wallet_status_for_tip().await;
     let available_balance =
         wallet_status.confirmed_available_balance(parent.header().height, timestamp);

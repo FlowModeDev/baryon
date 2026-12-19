@@ -1,4 +1,8 @@
 //! provides flexible APIs for creating and sending neptune transactions.
+
+// Modified by the Baryon project, 2026: a fee that does not pay
+// the burn is refused before proving, for a chained link too
+// (docs/design/emission.md, 2.4).
 //!
 //! [TransactionInitiator] wraps the [builder](super::builder) API.
 //!
@@ -14,6 +18,7 @@
 use std::sync::Arc;
 
 use itertools::Itertools;
+use neptune_consensus::block::emission;
 use neptune_consensus::chaintx::link_tx::LinkTx;
 use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
 use neptune_consensus::proof_abstractions::tasm::program::TritonVmProofJobOptions;
@@ -590,6 +595,16 @@ impl TransactionInitiator {
                 .await
                 .map_err(|err| error::SendError::Chained(err.to_string()))?;
 
+            // Baryon: refuse, before any proving, a fee that does not pay the
+            // burn of this link's own weight; the predecessors it chains with
+            // pay theirs (docs/design/emission.md, 2.4).
+            if network.is_baryon_family() {
+                let minimum = emission::tx_min_burn_fee(&link_primitive_witness.kernel.kernel);
+                if let Some(minimum) = minimum.filter(|minimum| fee < *minimum) {
+                    return Err(CreateTxError::FeeBelowBurn { fee, minimum }.into());
+                }
+            }
+
             let predecessors: Vec<ChainPredecessor> = selected
                 .iter()
                 .map(|(txid, _)| *txid)
@@ -827,6 +842,16 @@ impl TransactionInitiator {
 
         // Release lock ASAP
         drop(state_lock);
+
+        // Baryon: refuse, before any proving, a fee that does not pay the
+        // burn of the transaction's weight (docs/design/emission.md, 2.4).
+        if network.is_baryon_family() {
+            let kernel = tx_details.primitive_witness().kernel;
+            let minimum = emission::tx_min_burn_fee(&kernel);
+            if let Some(minimum) = minimum.filter(|minimum| fee < *minimum) {
+                return Err(error::CreateTxError::FeeBelowBurn { fee, minimum }.into());
+            }
+        }
 
         let consensus_rule_set = ConsensusRuleSet::infer_from(network, block_height);
 

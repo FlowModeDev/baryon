@@ -1,3 +1,9 @@
+// Modified by the Baryon project, 2026: the wallet looks for
+// premine UTXOs of its own network only; the block subsidy takes the network
+// (docs/design/emission.md, 1.4); on the Baryon networks the composer's UTXOs
+// are recovered from the block's coinbase, which may include the release of the
+// emission pool (docs/design/emission.md, 5.2).
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Debug;
@@ -387,7 +393,7 @@ impl WalletState {
             // Check if we are premine recipients, and add expected UTXOs if so.
             for (derivation_index, premine_key) in premine_keys.into_iter().enumerate() {
                 let own_receiving_address = premine_key.to_address();
-                for utxo in Block::premine_utxos() {
+                for utxo in Block::premine_utxos_for(configuration.network()) {
                     if utxo.lock_script_hash() == own_receiving_address.lock_script_hash() {
                         // Register key as known if it receives something.
                         wallet_state
@@ -909,7 +915,7 @@ impl WalletState {
             let receiver_preimage = key.privacy_preimage();
             block
                 .kernel
-                .guesser_fee_utxos()
+                .guesser_fee_utxos(self.configuration.network())
                 .expect("Block argument must have guesser fee UTXOs")
                 .into_iter()
                 .map(|utxo| IncomingUtxo {
@@ -1426,7 +1432,15 @@ impl WalletState {
             // if we have the necessary info to claim them
             if let Some(receiver_preimage) = composer_parameters.maybe_receiver_preimage() {
                 // derive the composer fee UTXOs as the own miner would have
-                let coinbase_amount = Block::block_subsidy(new_block.header().height);
+                //
+                // Baryon: the coinbase the block claims, which includes the
+                // release of the emission pool (docs/design/emission.md, 5.2).
+                let network = self.configuration.network();
+                let coinbase_amount = if network.is_baryon_family() {
+                    new_block.coinbase_amount()
+                } else {
+                    Block::block_subsidy(network, new_block.header().height)
+                };
                 let composer_txos =
                     composer_parameters.tx_outputs(coinbase_amount, new_block.header().timestamp);
 
@@ -1762,10 +1776,10 @@ impl WalletState {
 
         // Sanity check that `msa_state` agrees with the mutator set from the applied block
         assert_eq!(
-            block.mutator_set_accumulator_after().expect("Block must have mutator set after").clone().hash(),
+            block.mutator_set_accumulator_after(self.configuration.network()).expect("Block must have mutator set after").clone().hash(),
             msa_state.hash(),
             "\n\nMutator set in applied block:\n{}\n\nmust agree with that in wallet handler:\n{}\n\n",
-            block.mutator_set_accumulator_after().expect("Block must have mutator set after").clone().hash(),
+            block.mutator_set_accumulator_after(self.configuration.network()).expect("Block must have mutator set after").clone().hash(),
             msa_state.hash(),
         );
 
@@ -2085,14 +2099,16 @@ impl WalletState {
         );
 
         // Update database
-        let aocl_num_leafs_before_this_block =
-            block.mutator_set_accumulator_after()?.aocl.num_leafs()
-                - u64::try_from(
-                    block
-                        .mutator_set_update(self.configuration.network())?
-                        .additions
-                        .len(),
-                )?;
+        let aocl_num_leafs_before_this_block = block
+            .mutator_set_accumulator_after(self.configuration.network())?
+            .aocl
+            .num_leafs()
+            - u64::try_from(
+                block
+                    .mutator_set_update(self.configuration.network())?
+                    .additions
+                    .len(),
+            )?;
         let recovery_list = self
             .process_outputs_no_maintain_mps(
                 block,
@@ -2584,7 +2600,7 @@ pub(crate) mod tests {
             .transaction;
 
         // Make block 2, verify that Alice registers correct balance.
-        let block2 = invalid_block_with_transaction(&block1, tx_block2.clone().into());
+        let block2 = invalid_block_with_transaction(&block1, tx_block2.clone().into(), network);
         bob.lock_guard_mut()
             .await
             .set_new_tip(block2.clone())
@@ -2629,7 +2645,7 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .transaction;
-        let block3 = invalid_block_with_transaction(&block2, tx_block3.clone().into());
+        let block3 = invalid_block_with_transaction(&block2, tx_block3.clone().into(), network);
         alice
             .lock_guard_mut()
             .await
@@ -2725,7 +2741,7 @@ pub(crate) mod tests {
             .outputs(vec![bad_addition_record])
             .modify(tx_block2.kernel.clone());
         tx_block2.kernel = bad_kernel;
-        let block2 = invalid_block_with_transaction(&block1, tx_block2.clone());
+        let block2 = invalid_block_with_transaction(&block1, tx_block2.clone(), network);
 
         alice
             .lock_guard_mut()
@@ -2823,7 +2839,7 @@ pub(crate) mod tests {
             .outputs(vec![bad_addition_record])
             .modify(tx_block2.kernel.clone());
         tx_block2.kernel = bad_kernel;
-        let block2 = invalid_block_with_transaction(&block1, tx_block2.clone());
+        let block2 = invalid_block_with_transaction(&block1, tx_block2.clone(), network);
         alice
             .lock_guard_mut()
             .await
@@ -2963,7 +2979,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             assert!(block_1b
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(network)
                 .unwrap()
                 .verify(item, &msmp));
             assert_eq!(block_1b.hash(), mutxo.confirmed_in_block.0);
@@ -3003,7 +3019,9 @@ pub(crate) mod tests {
             "Monitored UTXO list must be empty at init"
         );
 
-        let genesis_msa = genesis_block.mutator_set_accumulator_after().unwrap();
+        let genesis_msa = genesis_block
+            .mutator_set_accumulator_after(network)
+            .unwrap();
         bob.wallet_state
             .update_wallet_state_with_new_block(&genesis_msa, &block1, true)
             .await;
@@ -3101,7 +3119,7 @@ pub(crate) mod tests {
                 make_mock_block(&latest_block, None, alice_key, rng.random(), network);
             bob.wallet_state
                 .update_wallet_state_with_new_block(
-                    &latest_block.mutator_set_accumulator_after().unwrap(),
+                    &latest_block.mutator_set_accumulator_after(network).unwrap(),
                     &new_block,
                     maintain_mps,
                 )
@@ -3284,7 +3302,7 @@ pub(crate) mod tests {
                 .1
                 .clone();
             assert!(genesis_block
-                .mutator_set_accumulator_after()
+                .mutator_set_accumulator_after(network)
                 .unwrap()
                 .verify(Tip5::hash(&utxo), &ms_membership_proof));
         }
@@ -3407,7 +3425,7 @@ pub(crate) mod tests {
                 eus.iter().map(|x| x.addition_record).unique().count(),
                 "Addition records from expected UTXOs must be unique"
             );
-            let ars_from_block = block1.guesser_fee_addition_records().unwrap();
+            let ars_from_block = block1.guesser_fee_addition_records(network).unwrap();
             for eu in eus {
                 assert!(
                     ars_from_block.contains(&eu.addition_record),
@@ -3619,7 +3637,7 @@ pub(crate) mod tests {
                 .next_unused_spending_key(KeyType::Generation)
                 .await;
 
-            let coinbase_amt = Block::block_subsidy(BlockHeight::genesis().next());
+            let coinbase_amt = Block::block_subsidy(network, BlockHeight::genesis().next());
             let mut half_coinbase_amt = coinbase_amt;
             half_coinbase_amt.div_two();
             let send_amt = NativeCurrencyAmount::coins(5);
@@ -4372,7 +4390,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-            let block_1a = invalid_block_with_transaction(&genesis, spending_tx_1a.into());
+            let block_1a = invalid_block_with_transaction(&genesis, spending_tx_1a.into(), network);
             let block_1b = invalid_empty_block(&genesis, network);
             let block_2b = invalid_empty_block(&block_1b, network);
             alice_global_lock
@@ -4487,7 +4505,7 @@ pub(crate) mod tests {
                 .get_wallet_status_for_tip()
                 .await;
             assert_eq!(
-                Block::block_subsidy(1u64.into()),
+                Block::block_subsidy(network, 1u64.into()),
                 wallet_status_1a.confirmed_total_balance(block_1a.header().height),
             );
 
@@ -4595,7 +4613,8 @@ pub(crate) mod tests {
                 .await
                 .unwrap()
                 .transaction;
-            let block_1 = invalid_block_with_transaction(&genesis_block, transaction.into());
+            let block_1 =
+                invalid_block_with_transaction(&genesis_block, transaction.into(), network);
 
             // some possible CLI configurations:
             // All CLI configurations store MSMPs, since we don't have an
@@ -4646,7 +4665,7 @@ pub(crate) mod tests {
 
                 let validator = UtxoValidator::Light {
                     tip: block_1.hash(),
-                    tip_msa: block_1.mutator_set_accumulator_after().unwrap(),
+                    tip_msa: block_1.mutator_set_accumulator_after(network).unwrap(),
                 };
                 let wallet_status_ = alice_wallet_state.get_wallet_status(&validator).await;
                 let balance_ =
@@ -4656,7 +4675,9 @@ pub(crate) mod tests {
                 let maintain_mps = true;
                 alice_wallet_state
                     .update_wallet_state_with_new_block(
-                        &genesis_block.mutator_set_accumulator_after().unwrap(),
+                        &genesis_block
+                            .mutator_set_accumulator_after(network)
+                            .unwrap(),
                         &block_1,
                         maintain_mps,
                     )
@@ -5029,7 +5050,7 @@ pub(crate) mod tests {
                 .announcements(announcements)
                 .outputs(outputs)
                 .modify(kernel);
-            let block1 = invalid_block_with_tx_kernel(&genesis, kernel);
+            let block1 = invalid_block_with_tx_kernel(&genesis, kernel, network);
 
             let recovered = wallet_state.recover_by_scanning(&block1).await;
 
@@ -5079,7 +5100,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-            let new_block = invalid_block_with_transaction(&previous_block, transaction);
+            let new_block = invalid_block_with_transaction(&previous_block, transaction, network);
             assert!(
                 new_block.body().transaction_kernel.announcements.is_empty(),
                 "Test assumption: composer reward not announced."
@@ -5269,7 +5290,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-            let new_block = invalid_block_with_transaction(&genesis_block, transaction);
+            let new_block = invalid_block_with_transaction(&genesis_block, transaction, network);
             let expected_utxos = composer_parameters.extract_expected_utxos(composer_txos);
             global_state_lock
                 .lock_guard_mut()
@@ -5481,7 +5502,7 @@ pub(crate) mod tests {
                         .proof
                         .clone()
                         .into_proof_collection(),
-                    block1.mutator_set_accumulator_after().unwrap(),
+                    block1.mutator_set_accumulator_after(network).unwrap(),
                     upgrade_incentive,
                     gobble_fee_recipient,
                     recipient_preimage,
@@ -5546,7 +5567,7 @@ pub(crate) mod tests {
 
             // upgrade transaction again
             // this time mutator set data
-            let block1_mutator_set = block1.mutator_set_accumulator_after().unwrap();
+            let block1_mutator_set = block1.mutator_set_accumulator_after(network).unwrap();
             let catch_up = MutatorSetCatchUp::from_update(
                 &block1_mutator_set,
                 &single_proof_transaction.kernel.inputs,

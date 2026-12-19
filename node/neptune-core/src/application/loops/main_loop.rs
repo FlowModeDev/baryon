@@ -1,3 +1,10 @@
+// Modified by the Baryon project, 2026: on networks whose proof
+// of work is RandomX, a block from the node's own miner or from the RPC server
+// has its work checked before it becomes the tip; the block subsidy takes the
+// network (docs/design/emission.md, 1.4); a block proposal's notification
+// carries the guesser's reward, the fee minus the burn on the Baryon networks
+// (docs/design/emission.md, 2.3).
+
 pub(crate) mod network_event_handler;
 pub mod proof_upgrader;
 
@@ -26,6 +33,7 @@ use neptune_mempool::mempool_update_job_result::MempoolUpdateJobResult;
 use neptune_mempool::transaction_kernel_id::Txid;
 use neptune_mempool::upgrade_incentive::UpgradeIncentive;
 use neptune_mempool::upgrade_priority::UpgradePriority;
+use neptune_p2p::block_proposal_notification::BlockProposalNotification;
 use neptune_p2p::peer::handshake_data::HandshakeData;
 use neptune_p2p::peer::link_tx_notification::LinkTxNotification;
 use neptune_p2p::peer::transaction_notification::TransactionNotification;
@@ -516,6 +524,16 @@ impl MainLoopHandler {
     ) -> Result<()> {
         let new_block_hash = new_block.hash();
 
+        // Baryon: the callers of this function do not all check the work, and
+        // where the proof of work is RandomX the block proof does not vouch
+        // for it (docs/design/randomx.md, D11).
+        let network = self.global_state_lock.cli().network;
+        if network.uses_randomx() && !new_block.has_own_proof_of_work(network) {
+            warn!("Got block {new_block_hash:x} without valid RandomX work. Discarding.");
+            self.main_to_miner_tx.send(MainToMiner::Continue);
+            return Ok(());
+        }
+
         // clone block in advance, so lock is held less time.
         let new_block_clone = (*new_block).clone();
 
@@ -625,9 +643,14 @@ impl MainLoopHandler {
                 }
 
                 // Share on network!
+                let network = self.global_state_lock.cli().network;
                 if !self.global_state_lock.cli().secret_compositions {
-                    let pmsg = MainToPeerTask::BlockProposalNotification((&block).into());
-                    self.main_to_peer_broadcast(pmsg);
+                    if let Some(notification) =
+                        BlockProposalNotification::of_proposal(&block, network)
+                    {
+                        let pmsg = MainToPeerTask::BlockProposalNotification(notification);
+                        self.main_to_peer_broadcast(pmsg);
+                    }
                 }
 
                 // Indicate to miner that block proposal was successfully
@@ -685,7 +708,10 @@ impl MainLoopHandler {
                         last_block.hash(),
                     );
                     if global_state_mut.cli().compose || global_state_mut.cli().guess {
-                        let block_subsidy = Block::block_subsidy(last_block.header().height);
+                        let block_subsidy = Block::block_subsidy(
+                            global_state_mut.cli().network,
+                            last_block.header().height,
+                        );
                         let guesser_fee = last_block.body().transaction_kernel.fee;
                         let guesser_fee_fraction =
                             guesser_fee.to_nau_f64() / block_subsidy.to_nau_f64();
@@ -978,7 +1004,7 @@ impl MainLoopHandler {
                 // state while we check if this proposal is favorable.
                 let guesser_reward = block
                     .body()
-                    .total_guesser_reward()
+                    .total_guesser_reward(self.global_state_lock.cli().network)
                     .expect("block received by main loop must have guesser reward");
                 let should_inform_own_miner = {
                     let mut global_state_mut = self.global_state_lock.lock_guard_mut().await;
@@ -1000,8 +1026,12 @@ impl MainLoopHandler {
                 // Notify all peers of the block proposal we just accepted. Do
                 // this regardless of the difference in guesser fee relative to
                 // the previous proposal (as long as it is positive).
-                let pmsg = MainToPeerTask::BlockProposalNotification((&*block).into());
-                self.main_to_peer_broadcast(pmsg);
+                let network = self.global_state_lock.cli().network;
+                if let Some(notification) = BlockProposalNotification::of_proposal(&block, network)
+                {
+                    let pmsg = MainToPeerTask::BlockProposalNotification(notification);
+                    self.main_to_peer_broadcast(pmsg);
+                }
 
                 if should_inform_own_miner {
                     if self.global_state_lock.cli().guess {
@@ -1678,13 +1708,16 @@ impl MainLoopHandler {
                 Ok(false)
             }
             RPCServerToMain::BroadcastBlockProposal => {
+                let network = self.global_state_lock.cli().network;
                 let pmsg = self
                     .global_state_lock
                     .lock_guard()
                     .await
                     .mining_state
                     .block_proposal
-                    .map(|proposal| MainToPeerTask::BlockProposalNotification(proposal.into()));
+                    .map(|proposal| BlockProposalNotification::of_proposal(proposal, network))
+                    .flatten()
+                    .map(MainToPeerTask::BlockProposalNotification);
                 if let Some(pmsg) = pmsg {
                     info!("Broadcasting block proposal notification to all peers.");
                     self.main_to_peer_broadcast(pmsg);
@@ -2707,7 +2740,7 @@ mod tests {
                 //    primitive witness.
                 // c) tx-outputs are unchanged by tx-update
                 let txid = tx.txid();
-                let block1_msa = block1.mutator_set_accumulator_after().unwrap();
+                let block1_msa = block1.mutator_set_accumulator_after(network).unwrap();
                 let new_tx = main_loop_handler
                     .global_state_lock
                     .lock_guard()

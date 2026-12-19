@@ -1,9 +1,14 @@
+// Modified by the Baryon project, 2026: on the Baryon networks
+// the guesser's fee of the work is the fee minus the burn
+// (docs/design/emission.md, 2.3).
+
 use std::fmt::Display;
 use std::time::Duration;
 use std::time::SystemTime;
 
 use neptune_consensus::block::Block;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
+use neptune_primitives::network::Network;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -23,13 +28,24 @@ impl GuessingWorkInfo {
         work_start: SystemTime,
         block: &Block,
         guesses_per_second: Option<u64>,
+        network: Network,
     ) -> Self {
+        // Baryon: what the guesser gets, the fee minus the burn, as the
+        // proposals it is compared with; upstream's fee elsewhere.
+        let total_guesser_fee = if network.is_baryon_family() {
+            block
+                .body()
+                .total_guesser_reward(network)
+                .unwrap_or_default()
+        } else {
+            block.body().transaction_kernel.fee
+        };
         Self {
             work_start,
             num_inputs: block.body().transaction_kernel.inputs.len(),
             num_outputs: block.body().transaction_kernel.outputs.len(),
             total_coinbase: block.body().transaction_kernel.coinbase.unwrap_or_default(),
-            total_guesser_fee: block.body().transaction_kernel.fee,
+            total_guesser_fee,
             guesses_per_second,
         }
     }

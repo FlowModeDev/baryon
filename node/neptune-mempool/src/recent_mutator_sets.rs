@@ -1,3 +1,7 @@
+// Modified by the Baryon project, 2026: the window knows its
+// network, whose burn may change the mutator set after a block
+// (docs/design/emission.md, 2.3).
+
 //! The mutator set at the tip and at its nearest ancestors.
 //!
 //! Lets the node admit a transaction built against a block that is no longer
@@ -17,6 +21,7 @@ use neptune_consensus::block::Block;
 use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
 use neptune_mutator_set::removal_record::RemovalRecord;
 use neptune_mutator_set::removal_record::absolute_index_set::AbsoluteIndexSet;
+use neptune_primitives::network::Network;
 use tasm_lib::prelude::Digest;
 
 /// How many blocks behind the tip a transaction's mutator set may be for the
@@ -46,6 +51,10 @@ struct Entry {
 pub struct RecentMutatorSets {
     /// Oldest first, tip last. Never empty.
     entries: VecDeque<Arc<Entry>>,
+
+    /// Baryon: the network of the chain, whose burn may change the mutator
+    /// set after a block (docs/design/emission.md, 2.3).
+    network: Network,
 }
 
 /// Why removal records do not hold at the tip.
@@ -64,16 +73,17 @@ impl RecentMutatorSets {
     /// # Panics
     ///
     /// Panics if the block has no mutator set after.
-    pub fn new(tip: &Block) -> Self {
-        let entry = Self::entry_for(tip);
+    pub fn new(tip: &Block, network: Network) -> Self {
+        let entry = Self::entry_for(tip, network);
         Self {
             entries: VecDeque::from([Arc::new(entry)]),
+            network,
         }
     }
 
-    fn entry_for(block: &Block) -> Entry {
+    fn entry_for(block: &Block, network: Network) -> Entry {
         let mutator_set_after = block
-            .mutator_set_accumulator_after()
+            .mutator_set_accumulator_after(network)
             .expect("Block held as tip must have mutator set after");
         Entry {
             block_hash: block.hash(),
@@ -90,7 +100,7 @@ impl RecentMutatorSets {
     ///
     /// Panics if the block has no mutator set after.
     pub fn update(&mut self, new_tip: &Block) {
-        let entry = Self::entry_for(new_tip);
+        let entry = Self::entry_for(new_tip, self.network);
         if new_tip.header().prev_block_digest != self.tip_block_hash() {
             self.entries.clear();
         }
@@ -221,8 +231,11 @@ impl RecentMutatorSets {
             mutator_set_after,
             removed: None,
         };
+        // No block enters such a window through `update`; the network,
+        // which only blocks need, is a placeholder.
         Self {
             entries: VecDeque::from([Arc::new(entry)]),
+            network: Network::Main,
         }
     }
 
@@ -280,8 +293,11 @@ mod tests {
     fn new_window_holds_only_the_tip() {
         let network = Network::Main;
         let genesis = Block::genesis(network);
-        let window = RecentMutatorSets::new(&genesis);
-        let genesis_msh = genesis.mutator_set_accumulator_after().unwrap().hash();
+        let window = RecentMutatorSets::new(&genesis, network);
+        let genesis_msh = genesis
+            .mutator_set_accumulator_after(network)
+            .unwrap()
+            .hash();
 
         assert_eq!(0, window.num_ancestors());
         assert_eq!(genesis.hash(), window.tip_block_hash());
@@ -296,8 +312,8 @@ mod tests {
     fn window_keeps_at_most_max_depth_ancestors() {
         let network = Network::Main;
         let blocks = chain(network, MAX_TX_SYNC_DEPTH + 3);
-        let mut window = RecentMutatorSets::new(&blocks[0]);
-        let msh = |block: &Block| block.mutator_set_accumulator_after().unwrap().hash();
+        let mut window = RecentMutatorSets::new(&blocks[0], network);
+        let msh = |block: &Block| block.mutator_set_accumulator_after(network).unwrap().hash();
 
         for (i, block) in blocks.iter().enumerate().skip(1) {
             window.update(block);
@@ -324,7 +340,7 @@ mod tests {
     fn reorganization_reduces_window_to_new_tip() {
         let network = Network::Main;
         let blocks = chain(network, 3);
-        let mut window = RecentMutatorSets::new(&blocks[0]);
+        let mut window = RecentMutatorSets::new(&blocks[0], network);
         for block in &blocks[1..] {
             window.update(block);
         }
@@ -337,7 +353,10 @@ mod tests {
 
         assert_eq!(0, window.num_ancestors());
         assert_eq!(block_2b.hash(), window.tip_block_hash());
-        let old_tip_msh = blocks[3].mutator_set_accumulator_after().unwrap().hash();
+        let old_tip_msh = blocks[3]
+            .mutator_set_accumulator_after(network)
+            .unwrap()
+            .hash();
         assert!(!window.contains(old_tip_msh));
     }
 
@@ -347,7 +366,7 @@ mod tests {
         // must not grow.
         let network = Network::Main;
         let blocks = chain(network, 2);
-        let mut window = RecentMutatorSets::new(&blocks[0]);
+        let mut window = RecentMutatorSets::new(&blocks[0], network);
         window.update(&blocks[1]);
         window.update(&blocks[2]);
         window.update(&blocks[2]);

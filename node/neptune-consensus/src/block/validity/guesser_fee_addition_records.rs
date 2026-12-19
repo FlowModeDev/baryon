@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: a test compares with the
+// kernel's records for an explicit reward (docs/design/emission.md, 2.3).
+
 use tasm_lib::arithmetic::u128::shift_right_static::ShiftRightStatic;
 use tasm_lib::arithmetic::u128::sub::Sub as U128Sub;
 use tasm_lib::field;
@@ -483,8 +486,7 @@ mod tests {
             let kernel = BlockKernel::new(header, body, BlockAppendix::new(vec![]));
             let block_hash: Digest = rng.random();
             let expected = kernel
-                .guesser_fee_addition_records(block_hash)
-                .unwrap()
+                .guesser_fee_addition_records_for_reward(block_hash, reward)
                 .into_iter()
                 .map(|record| record.canonical_commitment)
                 .collect::<Vec<_>>();

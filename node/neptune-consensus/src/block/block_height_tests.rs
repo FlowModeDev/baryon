@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the block subsidy takes
+// the network (docs/design/emission.md, section 1.4).
+
 //! Tests for [`BlockHeight`](neptune_primitives::block_height::BlockHeight).
 //!
 //! `BlockHeight` itself lives in `neptune-primitives`; these tests remain in
@@ -52,7 +55,7 @@ fn block_interval_times_generation_count_is_three_years() {
 
 #[test]
 fn asymptotic_limit_is_42_million() {
-    let generation_0_subsidy = Block::block_subsidy(BlockHeight::genesis().next());
+    let generation_0_subsidy = Block::block_subsidy(Network::Main, BlockHeight::genesis().next());
 
     // Genesis block does not contain block subsidy so it must be subtracted
     // from total number.
