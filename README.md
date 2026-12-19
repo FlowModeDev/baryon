@@ -15,6 +15,7 @@
 <br>
 
 <a href="#status"><kbd>&nbsp;STATUS&nbsp;</kbd></a>&nbsp;
+<a href="#get-baryon-and-keep-it"><kbd>&nbsp;GET&nbsp;BARYON&nbsp;</kbd></a>&nbsp;
 <a href="#what-baryon-is"><kbd>&nbsp;WHAT&nbsp;IT&nbsp;IS&nbsp;</kbd></a>&nbsp;
 <a href="#how-it-works"><kbd>&nbsp;HOW&nbsp;IT&nbsp;WORKS&nbsp;</kbd></a>&nbsp;
 <a href="#quick-start"><kbd>&nbsp;QUICK&nbsp;START&nbsp;</kbd></a>&nbsp;
@@ -57,6 +58,27 @@ Baryon changes the proof of work and the issuance rules.
 >   coins of any later network.
 > - **Nothing is sold.** There is no premine, no developer allocation and no
 >   sale of any kind.
+
+## Get Baryon and keep it
+
+> [!IMPORTANT]
+> **There is nothing to buy.** Baryon coins come into existence only as block
+> rewards, paid to whoever mines a block. The project sells nothing, takes no
+> payment, and holds no coins or keys for anyone.
+
+| Question | Answer |
+|---|---|
+| **How do I get Baryon?** | Mine it. Build the node, start it on the test network and let it mine with your processor ([quick start](#quick-start)). Each block it finds pays its reward into your wallet. |
+| **Where do I open a wallet?** | On your own computer, in the node. The node makes a wallet when it starts without one; `neptune-cli generate-wallet --network baryon-testnet-mock` makes one before that. |
+| **Where are my coins kept?** | In that wallet, on your computer. Its 18-word seed phrase is the wallet: `neptune-cli export-seed-phrase --network baryon-testnet-mock` shows it. Write it down and keep it offline. Whoever has it can spend the coins; without it, a lost computer loses them. `neptune-cli import-seed-phrase` rebuilds the wallet from it. |
+| **How do I see and use them?** | With the node running, `neptune-cli confirmed-available-balance` shows what you can spend: half of every reward is locked for three years. `neptune-cli next-receiving-address` gives an address to receive at, and `neptune-cli send-to-many` pays ([wallet, mining and rewards](#wallet-mining-and-rewards)). |
+| **Is there an app, a website or a phone wallet?** | No. The wallet is the node's own, used with `neptune-cli`. A site, an app or a person that offers Baryon for sale, or to keep it for you, does not come from this project. |
+
+> [!NOTE]
+> Today these are **test coins** on a test chain that runs on your computer.
+> There is no public network yet, so they exist only on your machine and on the
+> machines you connect yourself. Test coins have no value, a reset of the chain
+> discards them, and they never become coins of a later main network.
 
 ## What Baryon is
 
