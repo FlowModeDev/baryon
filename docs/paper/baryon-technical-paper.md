@@ -1,6 +1,6 @@
 # Baryon: technical paper
 
-**Draft 0.2, 2026-12-17, for the test network.**
+**Draft 0.3, 2026-12-19, for the test network.**
 Author: the Baryon project. Repository: https://github.com/FlowModeDev/baryon. Licence: Apache License 2.0, like the rest of the repository. Security reports: see `SECURITY.md` in the repository.
 
 > **Notice.** This is a technical description of software under development. It is not an offer of crypto-assets and not a crypto-asset white paper within the meaning of Regulation (EU) 2023/1114 (MiCA) [64]. There is no sale. Test coins have no value and never convert into coins of any later network. There is no main-network date.
@@ -370,7 +370,7 @@ Today the node's "burned supply" statistic reads a hand-written list of burns on
 
 ### 5.5 Lustration on Baryon
 
-On the Baryon networks lustration starts at block 1, with a counter of 128 coins: one block subsidy, since there is no premine or claims pool [23]. It therefore touches only the outputs of the genesis block (whose single output holds no coins) and of block 1. Those coins, at most 128, reveal their amount when they are spent [23]. The emission rules do not change this: block 1's maximum coinbase is still 128 coins, because the pool is empty before it [68, §5.3]. **Whether to keep lustration is open (Q4).** The options are to keep it, or to remove it from the consensus programs.
+On the Baryon networks lustration starts at block 1, with a counter of 128 coins: one block subsidy, since there is no premine or claims pool [23]. A spent output does not reveal its AOCL leaf index, only a range of leaves derived from its 45 Bloom-filter indices, so the rule applies to every output whose range could reach back to block 1 [73]. That is every output of AOCL batch 0 (leaves 0 to 7: on a chain whose blocks carry only coinbase outputs, the genesis block, block 1 and most of block 2), and an output of batch b (8 leaves each) with probability (1 − b/256)^45: about 84% for b = 1, 41% for b = 5 and 17% for b = 10, and none from batch 256 on [73]. The amounts that must be revealed therefore come from the earliest few hundred blocks and add up to far more than 128 coins, while each lustrated spend lowers the counter and a block that would take it below zero is invalid [73]. As configured, once 128 coins have been revealed, the remaining outputs that must lustrate cannot be spent. The emission rules do not change this: block 1's maximum coinbase is still 128 coins, because the pool is empty before it [68, §5.3]. **Whether to keep lustration is open (Q4).** The options are to remove it from the consensus programs, or to keep it with a counter that covers every output that may have to lustrate.
 
 ## 6. Upgrades
 
@@ -460,7 +460,7 @@ These items remain visible:
 
 - **Public kernel fields:** the fee, the timestamp, the coinbase amount, and the numbers of inputs, outputs and announcements [5]. The burn and the emission pool follow from them and are public too (Section 5).
 - **Receiver identifier.** Each on-chain notification to a Generation address carries the address's receiver identifier in plaintext. It is derived from the key seed and is the same for every payment, so an observer can link all on-chain notifications sent to one address. On-chain notification is the default; off-chain notification avoids the link, but a lost notification means the funds cannot be recovered from the seed [6].
-- **Lustrated amounts.** The amounts of block-1 coins, while lustration stays (Section 5.5).
+- **Lustrated amounts.** The amounts of early outputs that must lustrate, while lustration stays (Section 5.5).
 - **IP addresses,** visible to peers (Section 7.4).
 - **The position of a spent output in the output history.**
 
@@ -520,7 +520,7 @@ The recorded steps, with no dates and subject to change, are: the gate above; ev
 | Q1 | Burn rate | β = 2^−20 coin per unit of weight (about 0.0004 to 0.0008 coin per transfer, at most about 0.83 coin per block; Section 5.2), or a higher rate chosen before the main network's genesis; after it, a change is a network upgrade | Rate set and built; may be revised before main-network genesis |
 | Q2 | Test-chain reset | The moment at which every node of the private test chain discards its data, once the last stage of the emission work and the rename are built (Section 4.10) | To be agreed |
 | Q3 | Upgrade method | Miner signals in the version field and activation at a height after a threshold (BIP9/BIP8 style), node operators choosing their release; emergency releases at a fixed height; an upgradeable block program before genesis [66] | Proposal; nothing implemented |
-| Q4 | Lustration | Keep it (touches only block-1 coins), or remove it from the consensus programs | Open |
+| Q4 | Lustration | Remove it from the consensus programs, or keep it with a counter that covers every output that may have to lustrate (the 128-coin counter strands early outputs beyond it) | Open |
 | Q5 | Rename | Network ids, address prefix, protocol strings; the network ids enter the RandomX key, so every key and the test chain change | Open |
 | Q6 | Note-encryption KEM | Cryptographer's evaluation, or replacement with ML-KEM-1024 | Open |
 | Q7 | Network-level privacy | Tor or SOCKS5 transport | Planned, no date |
@@ -629,3 +629,4 @@ Paths are relative to the root of https://github.com/FlowModeDev/baryon.
 70. triton-vm pull request #455, "Audit Fixes", https://github.com/TritonVM/triton-vm/pull/455 ; tasm-lib pull request #174, https://github.com/TritonVM/tasm-lib/pull/174
 71. triton-vm pull request #452 (STIR in place of FRI), https://github.com/TritonVM/triton-vm/pull/452 ; Neptune Cash roadmap post of 2026-12-10, https://talk.neptune.cash/t/469
 72. neptune-core pull request #1005 (security fixes on `master`, not released on 2026-12-17). https://github.com/Neptune-Crypto/neptune-core/pull/1005
+73. `node/neptune-mutator-set/src/removal_record/absolute_index_set.rs` (`aocl_range`); `node/neptune-mutator-set/src/shared.rs` (`WINDOW_SIZE`, `CHUNK_SIZE`, `BATCH_SIZE`, `NUM_TRIALS`); `node/neptune-core/src/api/tx_initiation/builder/input_selector.rs` (inputs that must lustrate); `node/neptune-consensus/src/block/mod.rs` (lustration checks 2.p to 2.s).

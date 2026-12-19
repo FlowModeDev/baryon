@@ -18,6 +18,7 @@
 <a href="#what-baryon-is"><kbd>&nbsp;WHAT&nbsp;IT&nbsp;IS&nbsp;</kbd></a>&nbsp;
 <a href="#how-it-works"><kbd>&nbsp;HOW&nbsp;IT&nbsp;WORKS&nbsp;</kbd></a>&nbsp;
 <a href="#quick-start"><kbd>&nbsp;QUICK&nbsp;START&nbsp;</kbd></a>&nbsp;
+<a href="#wallet-mining-and-rewards"><kbd>&nbsp;WALLET&nbsp;</kbd></a>&nbsp;
 <a href="#documentation"><kbd>&nbsp;DOCS&nbsp;</kbd></a>&nbsp;
 <a href="#security"><kbd>&nbsp;SECURITY&nbsp;</kbd></a>
 
@@ -159,6 +160,56 @@ no peers:
 > together: [docs/running-a-test-node.md](docs/running-a-test-node.md). There is
 > no public test network yet.
 
+## Wallet, mining and rewards
+
+<img src="docs/assets/wallet-flow.svg" width="100%" alt="Four steps on a test network. 01 Wallet: generate it and back up its seed phrase. 02 Mine: compose and guess with RandomX on your processor. 03 Rewards: half of each reward is locked for three years. 04 Send: pay an address with a fee.">
+
+> [!NOTE]
+> There is no public test network yet: you mine on a local chain of your own,
+> alone or between machines of your own. Test coins have no value, and a reset
+> of the chain discards them.
+
+**`01` Wallet.** The node makes a wallet when it starts without one, so after
+the quick start you have one. To make it before the node ever starts, and to
+write down its seed phrase (18 words), from `node/`:
+
+```sh
+./target/release/neptune-cli generate-wallet --network baryon-testnet-mock
+./target/release/neptune-cli export-seed-phrase --network baryon-testnet-mock
+```
+
+`generate-wallet` leaves an existing wallet alone and says so.
+`import-seed-phrase` rebuilds the same wallet from the 18 words.
+
+**`02` Mine.** Start the node as in the quick start, if you stopped it:
+`--compose` builds blocks and `--guess` searches RandomX on `--guesser-threads`
+threads.
+`neptune-cli pause-miner` and `neptune-cli restart-miner` pause and resume it.
+
+**`03` Rewards.** Each block the node finds pays its reward to the node's
+wallet; half of every reward is locked for three years. With the node running:
+
+```sh
+./target/release/neptune-cli confirmed-available-balance
+./target/release/neptune-cli list-coins
+```
+
+**`04` Send.** `neptune-cli next-receiving-address` gives an address of your
+wallet. To pay an address:
+
+```sh
+./target/release/neptune-cli send-to-many --fee 0.01 <address>:<amount>
+```
+
+The wallet refuses a fee that does not cover the transaction's burn and names
+the least fee; send again with at least that fee. Coins of a chain's earliest
+blocks reveal their amount when spent, so a payment that uses them needs
+`--accept-lustrations` (section 5.5 of the
+[technical paper](docs/paper/baryon-technical-paper.md)).
+
+Each step in detail, with restoring a wallet and paying a second wallet of your
+own: [docs/running-a-test-node.md](docs/running-a-test-node.md).
+
 ## Documentation
 
 | Document | Contents |
@@ -169,7 +220,7 @@ no peers:
 | [docs/design/emission.md](docs/design/emission.md) | Halving schedule, cap, fee burn and the emission pool |
 | [docs/design/emission-check/](docs/design/emission-check/) | Independent recomputation of the emission arithmetic |
 | [docs/design/upgrades.md](docs/design/upgrades.md) | Proposal for protocol upgrades (not built) |
-| [docs/running-a-test-node.md](docs/running-a-test-node.md) | Building, running and mining on a local test network |
+| [docs/running-a-test-node.md](docs/running-a-test-node.md) | Building, running and mining on a local test network; the wallet, rewards and payments |
 | [node/](node/) | The node: Neptune Core v0.21.0 with Baryon's changes |
 | [GOVERNANCE.md](GOVERNANCE.md) | How decisions are made and how rules change |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |

@@ -497,6 +497,8 @@ These are not consensus code, but they must not overstate what the guesser gets.
 
 The lustration rules, snippets and encoding are untouched. Whether to keep lustration on Baryon at all is a separate, open decision.
 
+**Correction (2026-12-19).** "What can pass through block 1's AOCL range" is larger than block 1's coinbase. A spent output shows only a range of AOCL leaves, derived from its Bloom-filter indices (absolute_index_set.rs `aocl_range`), and the wallet and the consensus rules require lustration whenever that range reaches the threshold (input_selector.rs, mod.rs 2.p-2.s). So every output of AOCL batch 0 must lustrate, and an output of batch b with probability (1 - b/256)^45. The counter of 128 coins is therefore smaller than the amount that may have to pass: once it is used up, the remaining early outputs that must lustrate cannot be spent. Technical paper, section 5.5 and Q4.
+
 ### 5.4 Supply statistics and RPCs
 
 On Baryon networks:

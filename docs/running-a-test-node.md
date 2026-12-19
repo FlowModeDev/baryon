@@ -92,7 +92,75 @@ The node keeps its chain and wallet in `~/.local/share/neptune/baryon-testnet-mo
 To use another place, pass `--data-dir <DIR>` with an absolute path (the
 node adds the network's name below it).
 
-## 4. Mining
+## 4. The wallet
+
+Run `neptune-cli` in a second terminal, from `node/`, while the node keeps
+running in its own. A `neptune-cli` command without `--port` talks to the
+node on the default RPC port, 9799.
+
+The node makes a wallet when it starts without one, so after section 3 you
+have one already; `generate-wallet` then leaves it alone and says so. To make
+the wallet before the node ever starts, so that you can back it up before
+you mine:
+
+```sh
+./target/release/neptune-cli generate-wallet --network baryon-testnet-mock
+```
+
+It prints `New wallet generated.` and the path of `wallet.dat`, in
+`~/.local/share/neptune/baryon-testnet-mock/wallet/`. That file holds the
+wallet's secret seed. To see the path later:
+
+```sh
+./target/release/neptune-cli which-wallet --network baryon-testnet-mock
+```
+
+The wallet commands that read files directly (`generate-wallet`,
+`which-wallet`, `export-seed-phrase`, `import-seed-phrase`,
+`nth-receiving-address` and others) take a `--network` option whose default is
+upstream's main network: pass `--network baryon-testnet-mock` to them. If the
+node runs with `--data-dir <DIR>`, give `neptune-cli` the same option, before
+the command name (`neptune-cli --data-dir <DIR> which-wallet ...`).
+
+- **Back it up.** Write down the seed phrase, 18 words:
+
+  ```sh
+  ./target/release/neptune-cli export-seed-phrase --network baryon-testnet-mock
+  ```
+
+  Or copy the whole `wallet/` directory to another place. The other files in
+  that directory help recover outputs whose notifications were not stored on
+  chain.
+- **Restore it.** Stop the node before you restore. `import-seed-phrase` asks
+  for the 18 words, one at a time, and rebuilds the same wallet, with the same
+  addresses.
+  It refuses to run while the network's `wallet/` or `databases/wallet/`
+  directory exists: move both away, or restore into a new data directory with
+  `neptune-cli --data-dir <DIR> import-seed-phrase --network baryon-testnet-mock`.
+
+  ```sh
+  ./target/release/neptune-cli import-seed-phrase --network baryon-testnet-mock
+  ```
+
+- **Keep it secret.** Anyone with `wallet.dat` or the seed phrase can spend
+  the wallet's coins. A test wallet holds coins of no value, but do not reuse
+  its seed for anything else.
+
+### Receiving addresses
+
+With the node running, this prints a new address of the wallet each time; all
+of them lead to the same wallet:
+
+```sh
+./target/release/neptune-cli next-receiving-address
+```
+
+Without a running node, `nth-receiving-address <n> generation --network
+baryon-testnet-mock` prints the wallet's address number `n`. On the test
+network an address starts with `nolgay1` (Neptune's prefix `nolga`, then `y`
+for this network) and is about 3,500 characters long: always copy it whole.
+
+## 5. Mining
 
 Add the mining flags:
 
@@ -111,6 +179,9 @@ Add the mining flags:
 - `--guesser-threads <N>` sets how many threads search for work. Without it
   the node uses every available core; leave one or two free for the rest of
   the computer.
+- `--guesser-fraction <F>` (default 0.5) sets the share of the block subsidy
+  that the composer gives to the guesser. When one node does both, both shares
+  go to its own wallet.
 
 In the log, `Guessed at ... RandomX hashes per second` reports the speed and
 `Found valid RandomX work` marks each block found.
@@ -119,20 +190,94 @@ The target interval is 588 seconds. The difficulty rises while blocks come
 faster than that. On `baryon-testnet-mock`, when 1,176 seconds pass without a
 block, the next block may return to the minimum difficulty.
 
-Each block reward is paid to the node's wallet. Half of it, rounded down to
-the smallest unit, is locked for three years (an inherited consensus rule), so
-the available balance is about half of what was mined.
-
-In another terminal, from `node/`:
+To pause mining and resume it without stopping the node:
 
 ```sh
-./target/release/neptune-cli block-height
-./target/release/neptune-cli wallet-status
-./target/release/neptune-cli confirmed-available-balance
-./target/release/neptune-cli next-receiving-address
+./target/release/neptune-cli pause-miner
+./target/release/neptune-cli restart-miner
 ```
 
-## 5. Several nodes of your own
+## 6. Rewards and balances
+
+Each block your node finds pays the block's reward to the node's wallet: the
+block subsidy (128 coins per block for blocks 1 to 160,814), the block's claim
+on the emission pool, if any, and the fees of the transactions it includes,
+minus the block's burn. Half of every reward, rounded down to the smallest
+unit, is locked for three years (an inherited consensus rule). With the
+default settings, on a chain without payments, each block found adds four
+outputs of about 32 coins to the wallet: two you can spend at once and two
+locked for three years.
+
+With the node running:
+
+```sh
+./target/release/neptune-cli confirmed-available-balance
+./target/release/neptune-cli unconfirmed-available-balance
+./target/release/neptune-cli list-coins
+./target/release/neptune-cli wallet-status --table
+```
+
+- `confirmed-available-balance` is what you can spend now, counted from
+  confirmed blocks; time-locked coins are left out.
+- `unconfirmed-available-balance` also counts your transactions that are
+  still waiting in the mempool.
+- `list-coins` lists the available coins, then the time-locked ones with the
+  date each unlocks. It labels amounts `NPT`, the unit name inherited from
+  Neptune, until the rename.
+- `wallet-status --table` shows the wallet's outputs, spent and unspent, with
+  their release dates.
+
+After three blocks, `list-coins` ends like this:
+
+```text
+total available: 192.00000000 NPT
+total time-locked: 192.00000000 NPT
+```
+
+## 7. Sending coins
+
+To pay one address, or several at once:
+
+```sh
+./target/release/neptune-cli send-to-many --fee 0.01 <address>:<amount>
+./target/release/neptune-cli send-to-many --fee 0.01 <address>:<amount> <address>:<amount>
+```
+
+Amounts and the fee are in coins. The command prints `Successfully created
+transaction` and the transaction's id. The transaction waits in the mempool
+(`neptune-cli mempool-tx-count`) until a block includes it.
+
+- **The fee must cover the burn.** Each block burns part of its fees
+  ([docs/design/emission.md](design/emission.md)). The wallet refuses a fee
+  that does not pay the transaction's burn and names the least fee, for
+  example: `fee 0.00000000 does not pay this transaction's burn; the least fee
+  is 0.00045490`. Send again with `--fee` at least that amount.
+- **Early coins may need `--accept-lustrations`.** A spent coin must reveal
+  its amount when it could be one of block 1's coins (lustration, section 5.5
+  of the [technical paper](paper/baryon-technical-paper.md)). Because a spent
+  coin hides which output it was only among outputs of about the same age,
+  this applies to the coins of a chain's earliest blocks, and less and less
+  often to those of the next few hundred blocks. The wallet leaves such coins
+  out; when the others do not cover the payment, it refuses with
+  `Transaction requires lustration`. To pay with them anyway:
+
+  ```sh
+  ./target/release/neptune-cli send-to-many --fee 0.01 --accept-lustrations <address>:<amount>
+  ```
+
+  On a new chain the early payments almost always need it. The amounts revealed
+  this way can add up to at most 128 coins on a network; past that, coins that
+  must reveal their amount cannot be spent. This is an open question of the
+  paper (Q4).
+- **The receiver sees it after synchronising.** A payment reaches the
+  receiver's wallet once it is in a block and the receiver's node has that
+  block; their `confirmed-available-balance` then includes it. A payment
+  received this way is not time-locked.
+
+To try it alone, follow "A payment between two wallets of your own" at the
+end of section 8.
+
+## 8. Several nodes of your own
 
 To connect machines you control, one node listens and the others connect to
 it.
@@ -182,33 +327,36 @@ ports, and point `neptune-cli` at its RPC port:
 Here the node on the default ports must listen on 127.0.0.1 without
 `--restrict-peers-to-list`.
 
+### A payment between two wallets of your own
+
+On one machine, restart your mining node without `--restrict-peers-to-list`,
+so that a second node can connect to it:
+
+```sh
+./target/release/neptune-cli shutdown
+./target/release/neptune-core --network baryon-testnet-mock \
+  --peer-listen-addr 127.0.0.1 \
+  --tx-proving-capability=singleproof --compose --guess --guesser-threads 4
+```
+
+Start the second node as above, with `--data-dir ~/baryon-node-2` and the
+ports 19798-19801; it makes its own wallet. Then, in another terminal:
+
+```sh
+./target/release/neptune-cli --port 19799 next-receiving-address
+./target/release/neptune-cli send-to-many --fee 0.01 --accept-lustrations <that address>:1
+./target/release/neptune-cli --port 19799 confirmed-available-balance
+```
+
+The `--port 19799 next-receiving-address` command asks the second node for an
+address of its wallet. `send-to-many` pays 1 coin to it from your mining
+node's wallet. Once a block includes the payment and the second node has that
+block, the last command shows it.
+
 When nodes lose their connection, each keeps mining alone; when they meet
 again, they synchronise and keep the chain with the most work.
 
-## 6. The wallet
-
-When it starts without a wallet, the node creates one in
-`~/.local/share/neptune/baryon-testnet-mock/wallet/`. The file `wallet.dat`
-there holds the wallet's secret seed. To see the path:
-
-```sh
-./target/release/neptune-cli which-wallet --network baryon-testnet-mock
-```
-
-The wallet commands that read files directly (`which-wallet`,
-`export-seed-phrase`, `nth-receiving-address` and others) take a `--network`
-option whose default is upstream's main network: pass
-`--network baryon-testnet-mock` to them.
-
-- **Back it up.** Copy the whole `wallet/` directory to another place, or write
-  down the seed phrase (`neptune-cli export-seed-phrase --network baryon-testnet-mock`).
-  The other files in that directory help recover outputs whose notifications
-  were not stored on chain.
-- **Keep it secret.** Anyone with `wallet.dat` or the seed phrase can spend
-  the wallet's coins. A test wallet holds coins of no value, but do not reuse
-  its seed for anything else.
-
-## 7. Stopping the node
+## 9. Stopping the node
 
 ```sh
 ./target/release/neptune-cli shutdown
@@ -216,7 +364,7 @@ option whose default is upstream's main network: pass
 
 Pressing Ctrl+C in the node's terminal also stops it cleanly.
 
-## 8. When the chain changes
+## 10. When the chain changes
 
 A change of the test network's genesis or rules starts a new chain. A node
 refuses to start on a data directory that holds a chain of another genesis

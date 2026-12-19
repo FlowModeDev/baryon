@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="236" viewBox="0 0 1280 236" role="img" aria-labelledby="t d"><title id="t">Wallet, mining and rewards in four steps</title><desc id="d">Four steps on a test network. 01 Wallet: generate it and back up its seed phrase. 02 Mine: compose and guess with RandomX on your processor. 03 Rewards: half of each reward is locked for three years. 04 Send: pay an address with a fee.</desc><defs>
+  <clipPath id="wclip"><rect width="1280" height="236" rx="22"/></clipPath>
+  <linearGradient id="wbg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#070a15"/><stop offset="1" stop-color="#0c1228"/></linearGradient>
+  <pattern id="whex" width="31.18" height="54" patternUnits="userSpaceOnUse"><path d="M0,-18L15.59,-9L15.59,9L0,18L-15.59,9L-15.59,-9ZM31.18,-18L46.77,-9L46.77,9L31.18,18L15.59,9L15.59,-9ZM15.59,9L31.18,18L31.18,36L15.59,45L0,36L0,18ZM0,36L15.59,45L15.59,63L0,72L-15.59,63L-15.59,45ZM31.18,36L46.77,45L46.77,63L31.18,72L15.59,63L15.59,45Z" fill="none" stroke="#2a3a6a" stroke-width="1"/></pattern>
+  <filter id="wblob" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="60"/></filter>
+  <marker id="war" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M0,0L10,5L0,10L3,5Z" fill="#97a3c4"/></marker>
+</defs><g clip-path="url(#wclip)">
+  <rect width="1280" height="236" fill="url(#wbg)"/>
+  <circle cx="160" cy="60" r="160" fill="#4fe3ff" fill-opacity="0.09" filter="url(#wblob)"/><circle cx="1120" cy="200" r="170" fill="#ff5ad9" fill-opacity="0.09" filter="url(#wblob)"/>
+  <rect width="1280" height="236" fill="url(#whex)" opacity="0.22"/>
+</g><rect x="0.75" y="0.75" width="1278.5" height="234.5" rx="22" fill="none" stroke="#27345c" stroke-width="1.5"/><path d="M18,36V18H36M1244,18H1262V36M1262,200V218H1244M36,218H18V200" fill="none" stroke="#5d6a8f" stroke-width="1.5"/>
+<g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace">
+  <path d="M62,48H310V174L296,188H48V62Z" fill="#0d1430" fill-opacity="0.92" stroke="#4fe3ff" stroke-opacity="0.8" stroke-width="1.6"/><path d="M62,48H310" stroke="#4fe3ff" stroke-width="3"/>
+  <text x="68" y="84" font-size="15" font-weight="700" fill="#4fe3ff" letter-spacing="1">01</text><text x="106" y="84" font-size="21" font-weight="700" fill="#e8edff" letter-spacing="1.5">WALLET</text>
+  <text x="68" y="120" font-size="16" fill="#97a3c4">generate it, then</text><text x="68" y="144" font-size="16" fill="#97a3c4">back up the seed</text>
+  <text x="68" y="172" font-size="14" fill="#4fe3ff">export-seed-phrase</text>
+
+  <path d="M376,48H624V174L610,188H362V62Z" fill="#0d1430" fill-opacity="0.92" stroke="#a98bff" stroke-opacity="0.8" stroke-width="1.6"/><path d="M376,48H624" stroke="#a98bff" stroke-width="3"/>
+  <text x="382" y="84" font-size="15" font-weight="700" fill="#a98bff" letter-spacing="1">02</text><text x="420" y="84" font-size="21" font-weight="700" fill="#e8edff" letter-spacing="1.5">MINE</text>
+  <text x="382" y="120" font-size="16" fill="#97a3c4">RandomX on your</text><text x="382" y="144" font-size="16" fill="#97a3c4">processor</text>
+  <text x="382" y="172" font-size="14" fill="#a98bff">--compose --guess</text>
+
+  <path d="M690,48H938V174L924,188H676V62Z" fill="#0d1430" fill-opacity="0.92" stroke="#d472ec" stroke-opacity="0.8" stroke-width="1.6"/><path d="M690,48H938" stroke="#d472ec" stroke-width="3"/>
+  <text x="696" y="84" font-size="15" font-weight="700" fill="#d472ec" letter-spacing="1">03</text><text x="734" y="84" font-size="21" font-weight="700" fill="#e8edff" letter-spacing="1.5">REWARDS</text>
+  <text x="696" y="120" font-size="16" fill="#97a3c4">half of each one</text><text x="696" y="144" font-size="16" fill="#97a3c4">locked for 3 years</text>
+  <text x="696" y="172" font-size="14" fill="#d472ec">list-coins</text>
+
+  <path d="M1004,48H1252V174L1238,188H990V62Z" fill="#0d1430" fill-opacity="0.92" stroke="#ff5ad9" stroke-opacity="0.8" stroke-width="1.6"/><path d="M1004,48H1252" stroke="#ff5ad9" stroke-width="3"/>
+  <text x="1010" y="84" font-size="15" font-weight="700" fill="#ff5ad9" letter-spacing="1">04</text><text x="1048" y="84" font-size="21" font-weight="700" fill="#e8edff" letter-spacing="1.5">SEND</text>
+  <text x="1010" y="120" font-size="16" fill="#97a3c4">pay an address,</text><text x="1010" y="144" font-size="16" fill="#97a3c4">with a fee</text>
+  <text x="1010" y="172" font-size="14" fill="#ff5ad9">send-to-many</text>
+</g>
+<g fill="none" stroke-width="2" stroke-dasharray="6 6"><path d="M316,118H356" stroke="#4fe3ff" marker-end="url(#war)"/><path d="M630,118H670" stroke="#a98bff" marker-end="url(#war)"/><path d="M944,118H984" stroke="#d472ec" marker-end="url(#war)"/></g>
+</svg>
