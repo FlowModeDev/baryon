@@ -1,5 +1,6 @@
 // Modified by the Baryon project, 2026: the mutator set after a
-// block takes the network (docs/design/emission.md, 2.3).
+// block takes the network (docs/design/emission.md, 2.3); the tests give
+// `send` its fee, which is now optional (public test network, default fee).
 
 mod common;
 
@@ -123,7 +124,7 @@ pub async fn simple_raise() -> anyhow::Result<()> {
         .send(
             vec![(bob_address, payment_amount)],
             Default::default(),
-            fee_amount,
+            Some(fee_amount),
             Timestamp::now(),
             accept_lustrations,
         )
@@ -227,7 +228,7 @@ pub async fn raise_followed_by_update() -> anyhow::Result<()> {
         .send(
             vec![(bob_address, payment_amount)],
             Default::default(),
-            fee_amount,
+            Some(fee_amount),
             Timestamp::now(),
             accept_lustrations,
         )

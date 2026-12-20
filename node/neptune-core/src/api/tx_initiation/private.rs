@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the fee to check is optional, for a
+// payment whose fee the node chooses (public test network, default fee).
+
 // private module. module docs not needed.
 use std::sync::Arc;
 
@@ -61,9 +64,10 @@ impl TransactionInitiatorPrivate {
         Ok(())
     }
 
+    /// Baryon: `fee` is `None` where the node will choose the fee.
     pub(super) async fn check_proceed_with_send(
         &self,
-        fee: NativeCurrencyAmount,
+        fee: Option<NativeCurrencyAmount>,
     ) -> Result<(), error::SendError> {
         if self.global_state_lock.cli().no_transaction_initiation {
             tracing::warn!(
@@ -73,7 +77,7 @@ impl TransactionInitiatorPrivate {
         }
 
         // abort early on negative fee
-        if fee.is_negative() {
+        if fee.is_some_and(|fee| fee.is_negative()) {
             tracing::warn!("Cannot send negative-fee transaction.");
             return Err(error::CreateTxError::NegativeFee.into());
         }

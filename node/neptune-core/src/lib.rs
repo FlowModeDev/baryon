@@ -2,7 +2,11 @@
 // work is RandomX, the node starts RandomX with its self-check and refuses to
 // run on a stored tip without valid work; on the Baryon networks it refuses a
 // data directory whose chain has another genesis block; it does not run the
-// Baryon main network, which has not launched.
+// Baryon main network, which has not launched; on the Baryon networks it
+// binds no legacy listener (docs/design/test-network.md); with
+// `--ephemeral-peer-data` it keeps peer data in memory, and refuses to start
+// while peer data files of an earlier run are in the data directory; a
+// rehearsal build says so at start.
 
 // recursion limit for macros (e.g. triton_asm!)
 #![recursion_limit = "2048"]
@@ -66,6 +70,7 @@ use neptune_locks::tokio as sync_tokio;
 use neptune_p2p::peer::handshake_data::HandshakeData;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::network::Network;
+use neptune_primitives::network::REHEARSAL_GENESIS;
 use neptune_wallet::wallet_entropy::WalletEntropy;
 use neptune_wallet::wallet_file::WalletFileContext;
 use prelude::tasm_lib;
@@ -113,6 +118,10 @@ const PEER_CHANNEL_CAPACITY: usize = 1000;
 const MINER_CHANNEL_CAPACITY: usize = 10;
 const RPC_CHANNEL_CAPACITY: usize = 1000;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Baryon: the default of `--peer-port`, the legacy listen port, which the
+/// Baryon networks do not use (docs/design/test-network.md).
+const LEGACY_DEFAULT_PEER_PORT: u16 = 9798;
 
 /// Causes compilation failures on targets where `u32` does not fit within a
 /// `usize`.
@@ -172,6 +181,55 @@ fn start_randomx(network: Network) -> Result<()> {
     Ok(())
 }
 
+/// Baryon: a rehearsal build, made with the cargo feature `rehearsal-genesis`,
+/// warns at start that its test network is not the public one: it has the
+/// genesis of the rehearsal the build was made for, no bootstrap entry, and a
+/// data directory of its own. Logged as an error, so that it shows also on a
+/// node that logs errors only, such as a seed node.
+fn warn_of_rehearsal_genesis() {
+    if REHEARSAL_GENESIS {
+        let network = Network::BaryonTestnetMock;
+        error!(
+            "rehearsal genesis: this build was made for a rehearsal. On {network} it has the \
+             genesis of a launch at {} ms since the Unix epoch, no bootstrap entry, and data \
+             in {network}-rehearsal; it does not join the public test network.",
+            network.launch_date().to_millis()
+        );
+    }
+}
+
+/// Baryon: where a node keeps peer data between runs: the address book, the
+/// black list and the database of standings by IP address. With
+/// `--ephemeral-peer-data` none of them is written.
+fn peer_data_paths(data_directory: &DataDirectory) -> [PathBuf; 3] {
+    let network_config =
+        NetworkConfig::default().with_subdirectory(data_directory.network_subdirectory());
+    [
+        network_config.address_book_file(),
+        network_config.blacklist_file(),
+        data_directory.banned_ips_database_dir_path(),
+    ]
+}
+
+/// Baryon: with `--ephemeral-peer-data`, the node does not start while peer
+/// data of an earlier run is in its data directory: it would not be read,
+/// and it would stay on disk. The operator removes it; nothing is deleted
+/// here.
+fn refuse_leftover_peer_data(data_directory: &DataDirectory) -> Result<()> {
+    let leftovers = peer_data_paths(data_directory)
+        .into_iter()
+        .filter(|path| path.exists())
+        .collect_vec();
+    if !leftovers.is_empty() {
+        bail!(
+            "--ephemeral-peer-data keeps peer data in memory only, but the data directory \
+             holds peer data of an earlier run: {}. Remove it and start again.",
+            leftovers.iter().map(|path| path.display()).join(", "),
+        );
+    }
+    Ok(())
+}
+
 pub async fn initialize(
     mut cli_args: cli_args::Args,
     injected_wallet_entropy: Option<WalletEntropy>,
@@ -186,12 +244,20 @@ pub async fn initialize(
 
     refuse_unlaunched_network(cli_args.network)?;
     info!("Starting neptune-core node on {}.", cli_args.network);
+    warn_of_rehearsal_genesis();
     start_randomx(cli_args.network)?;
 
     // Get data directory (wallet, block database), create one if none exists
     let data_directory = DataDirectory::get(cli_args.data_dir.clone(), cli_args.network)?;
     DataDirectory::create_dir_if_not_exists(&data_directory.root_dir_path()).await?;
     info!("Data directory is {}", data_directory);
+
+    // Baryon: with `--ephemeral-peer-data`, which only the Baryon networks
+    // accept, peer data stays in memory.
+    if cli_args.ephemeral_peer_data {
+        refuse_leftover_peer_data(&data_directory)?;
+        info!("Peer data is kept in memory only.");
+    }
 
     // Initialize global state
     let genesis = Block::genesis(cli_args.network);
@@ -203,7 +269,7 @@ pub async fn initialize(
     )
     .await?;
 
-    let peers = Peers::initialize(&data_directory).await?;
+    let peers = Peers::initialize(&data_directory, cli_args.ephemeral_peer_data).await?;
 
     let (rpc_server_to_main_tx, rpc_server_to_main_rx) =
         mpsc::channel::<RPCServerToMain>(RPC_CHANNEL_CAPACITY);
@@ -364,7 +430,8 @@ pub async fn initialize(
         .with_cli_bans(cli_args.bans.clone())
         .with_cli_peers(cli_peers_for_network_actor)
         .with_external_addresses(cli_args.own_public_addresses())
-        .with_relay_server(!cli_args.disable_relay_server);
+        .with_relay_server(!cli_args.disable_relay_server)
+        .with_persist_peer_data(!cli_args.ephemeral_peer_data);
     let identity = resolve_identity(
         cli_args
             .identity_file
@@ -418,15 +485,31 @@ pub async fn initialize(
 
     // Bind socket to port on this machine, to handle incoming legacy
     // connections.
+    // Baryon: the Baryon networks have no legacy listener; their peers connect
+    // over libp2p only (docs/design/test-network.md). Upstream's networks
+    // keep the listener, and its loopback stand-in when incoming connections
+    // are disallowed.
     let incoming_peer_listener = if let Some(incoming_peer_listener) = cli_args.own_listen_port() {
         let ret = TcpListener::bind((cli_args.peer_listen_addr, incoming_peer_listener))
            .await
            .with_context(|| format!("Failed to bind to local TCP port {}:{}. Is an instance of this program already running?", cli_args.peer_listen_addr, incoming_peer_listener))?;
         info!("Now listening for incoming peer-connections");
-        ret
+        Some(ret)
+    } else if cli_args.network.is_baryon_family() {
+        info!(
+            "No legacy peer listener on {}: peers connect over libp2p only",
+            cli_args.network
+        );
+        if cli_args.peer_port != LEGACY_DEFAULT_PEER_PORT {
+            info!(
+                "--peer-port {} has no effect on {}",
+                cli_args.peer_port, cli_args.network
+            );
+        }
+        None
     } else {
         info!("Not accepting incoming peer-connections");
-        TcpListener::bind("127.0.0.1:0").await?
+        Some(TcpListener::bind("127.0.0.1:0").await?)
     };
 
     let tip_height = global_state_lock.lock_guard().await.chain.tip_height();
@@ -844,6 +927,59 @@ mod unlaunched_network_tests {
             Network::Testnet(0),
         ] {
             assert!(refuse_unlaunched_network(network).is_ok(), "{network}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod leftover_peer_data_tests {
+    use super::*;
+    use crate::tests::shared::files::unit_test_data_directory;
+
+    #[test]
+    fn peer_data_paths_are_the_three_the_node_writes() {
+        let data_directory = unit_test_data_directory(Network::BaryonTestnetMock).unwrap();
+        let root = data_directory.root_dir_path();
+        assert_eq!(
+            [
+                root.join("network").join("address-book.json"),
+                root.join("network").join("blacklist.json"),
+                root.join("databases").join("banned_ips"),
+            ],
+            peer_data_paths(&data_directory)
+        );
+    }
+
+    #[test]
+    fn each_leftover_is_refused_by_name_and_kept() {
+        let empty = unit_test_data_directory(Network::BaryonTestnetMock).unwrap();
+        assert!(refuse_leftover_peer_data(&empty).is_ok());
+
+        // The address book and the black list are files, the standings a
+        // database directory.
+        for (index, is_directory) in [(0, false), (1, false), (2, true)] {
+            let data_directory = unit_test_data_directory(Network::BaryonTestnetMock).unwrap();
+            let leftover = peer_data_paths(&data_directory)[index].clone();
+            if is_directory {
+                std::fs::create_dir_all(&leftover).unwrap();
+            } else {
+                std::fs::create_dir_all(leftover.parent().unwrap()).unwrap();
+                std::fs::write(&leftover, "{}").unwrap();
+            }
+
+            let error = refuse_leftover_peer_data(&data_directory)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&leftover.display().to_string()),
+                "the refusal must name {}: {error}",
+                leftover.display()
+            );
+            assert!(
+                leftover.exists(),
+                "the refusal must not delete {}",
+                leftover.display()
+            );
         }
     }
 }

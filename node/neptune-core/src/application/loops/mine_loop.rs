@@ -2,7 +2,12 @@
 // of work is RandomX, guessing goes to the module `randomx_guesser`; on the
 // Baryon networks both composers leave out transactions whose fees do not pay
 // their burns and refuse a block transaction that does not cover its burn
-// (docs/design/emission.md, 2.4).
+// (docs/design/emission.md, 2.4); the merge limit comes from
+// `Args::compose_mergers`, 20 by default on the Baryon test network; the
+// guesser takes the difficulty from `difficulty_rule`, which rule 0.e and the
+// header check share, and on the Baryon networks dates its block at least the
+// minimum block time after the parent (docs/design/test-network.md); a cancel
+// signal that finds the composer already gone no longer stops the mining task.
 
 pub(crate) mod guesser_configuration;
 pub mod mock_block_generator;
@@ -37,7 +42,7 @@ use neptune_job_queue::errors::JobHandleError;
 use neptune_mempool::tx_upgrade_filter::TxUpgradeFilter;
 use neptune_mempool::upgrade_priority::UpgradePriority;
 use neptune_primitives::block_height::BlockHeight;
-use neptune_primitives::difficulty_control::difficulty_control;
+use neptune_primitives::difficulty_control::Difficulty;
 use neptune_primitives::network::Network;
 use neptune_primitives::timestamp::Timestamp;
 use neptune_wallet::composer_parameters::prepare_coinbase_transaction_stateless;
@@ -184,7 +189,7 @@ async fn extend_block_transaction(
             consensus_rule_set,
             network,
             max_kernel_len,
-            Some(global_state_lock.cli().max_num_compose_mergers.get()),
+            Some(global_state_lock.cli().compose_mergers()),
             // The leaf price applies to a tip's first proposal only. A later
             // one is worth building whenever it pays the recomposition fee.
             NativeCurrencyAmount::zero(),
@@ -279,7 +284,7 @@ pub(crate) async fn mock_compose_block(
         consensus_rule_set,
         network,
         max_kernel_len,
-        Some(gs.cli().max_num_compose_mergers.get()),
+        Some(gs.cli().compose_mergers()),
         gs.cli().min_fee_per_swbf_leaf,
     );
     drop(gs);
@@ -358,6 +363,60 @@ fn std_rng_from_thread_rng() -> StdRng {
     StdRng::from_seed(seed)
 }
 
+/// Baryon: the timestamp that the guesser gives its block: `now`, and on the
+/// Baryon networks at least the minimum block time after the parent, so that
+/// a parent dated ahead of this node's clock does not make every block the
+/// guesser finds invalid (docs/design/test-network.md). Upstream's networks
+/// stamp `now`.
+fn guess_timestamp(
+    network: Network,
+    now: Timestamp,
+    previous_block_header: &BlockHeader,
+) -> Timestamp {
+    if network.is_baryon_family() {
+        max(
+            now,
+            previous_block_header.timestamp + network.minimum_block_time(),
+        )
+    } else {
+        now
+    }
+}
+
+/// Baryon: the difficulty that the guesser gives a block dated `timestamp`
+/// after `previous_block_header`. It is the expected difficulty of
+/// `difficulty_rule`, which rule 0.e and the header check share
+/// (docs/design/test-network.md). A block dated less than the minimum block
+/// time after its parent has none, and is invalid whatever its difficulty;
+/// the guesser then gives it what upstream's guesser gave it.
+fn difficulty_for_guess(
+    network: Network,
+    timestamp: Timestamp,
+    previous_block_header: &BlockHeader,
+    override_target_block_interval: Option<Timestamp>,
+) -> Difficulty {
+    let mut parameters = difficulty_rule::DifficultyParameters::of(network);
+    if let Some(target_block_interval) = override_target_block_interval {
+        parameters = parameters.with_target_block_interval(target_block_interval);
+    }
+
+    parameters
+        .expected_difficulty(
+            timestamp,
+            previous_block_header.timestamp,
+            previous_block_header.difficulty,
+            previous_block_header.height,
+        )
+        .unwrap_or_else(|| {
+            parameters.difficulty_ignoring_order(
+                timestamp,
+                previous_block_header.timestamp,
+                previous_block_header.difficulty,
+                previous_block_header.height,
+            )
+        })
+}
+
 /// Guess the nonce in parallel until success.
 fn guess_worker(
     network: Network,
@@ -376,7 +435,11 @@ fn guess_worker(
         guess_rate,
     } = guessing_configuration;
 
-    let now = now.unwrap_or(Timestamp::now());
+    let now = guess_timestamp(
+        network,
+        now.unwrap_or(Timestamp::now()),
+        &previous_block_header,
+    );
 
     debug!(
         "prev block height: {}, prev block time: {}, now: {}",
@@ -386,25 +449,19 @@ fn guess_worker(
     // Following code must match the rules in `[Block::has_proof_of_work]`.
     let should_reset_difficulty =
         Block::should_reset_difficulty(network, now, previous_block_header.timestamp);
-    let new_difficulty = if should_reset_difficulty {
-        let new_difficulty = network.genesis_difficulty();
+    let new_difficulty = difficulty_for_guess(
+        network,
+        now,
+        &previous_block_header,
+        override_target_block_interval,
+    );
+    if should_reset_difficulty && new_difficulty == network.genesis_difficulty() {
         info!(
             "resetting difficulty to genesis: {}. {} seconds elapsed since previous block",
             new_difficulty,
             (now - previous_block_header.timestamp).to_millis() / 1000
         );
-        new_difficulty
-    } else {
-        let target_block_interval =
-            override_target_block_interval.unwrap_or(network.target_block_interval());
-        difficulty_control(
-            now,
-            previous_block_header.timestamp,
-            previous_block_header.difficulty,
-            target_block_interval,
-            previous_block_header.height,
-        )
-    };
+    }
 
     let new_block_height = block.header().height;
     let consensus_rule_set = ConsensusRuleSet::infer_from(network, new_block_height);
@@ -719,7 +776,7 @@ pub(crate) async fn create_block_transaction_from(
     let max_kernel_len = new_rules.max_recommended_block_tx_kernel_size();
 
     // Get most valuable transactions from mempool.
-    let max_num_mergers = global_state_lock.cli().max_num_compose_mergers.get();
+    let max_num_mergers = global_state_lock.cli().compose_mergers();
     let min_fee_per_swbf_leaf = global_state_lock.cli().min_fee_per_swbf_leaf;
     let mut transactions_to_merge = match &tx_merge_origin {
         TxMergeOrigin::Mempool => global_state_lock
@@ -1277,8 +1334,12 @@ pub(crate) async fn mine(
             global_state_lock.set_mining_status_to_inactive().await;
         }
         if stop_composing {
-            if !composer_task.is_finished() {
-                cancel_compose_tx.send(())?;
+            // A composer that has finished its work drops its receiver before
+            // its task ends, so the send can find no receiver. That composer
+            // needs no cancel signal, and the send's error must not end the
+            // mining task: with `?`, the miner stopped for good, while the
+            // node ran on without it.
+            if !composer_task.is_finished() && cancel_compose_tx.send(()).is_ok() {
                 debug!("Cancel signal sent to composer worker.");
             }
             // avoid duplicate call if stop_guessing is also true.
@@ -2877,6 +2938,147 @@ pub(crate) mod tests {
         assert!(main_to_miner_tx.is_closed());
 
         Ok(())
+    }
+
+    /// Baryon: on the Baryon networks the guesser dates its block at least
+    /// the minimum block time after its parent; upstream's networks stamp
+    /// `now` (docs/design/test-network.md).
+    #[test]
+    fn guess_timestamp_follows_the_parent_on_the_baryon_networks() {
+        for network in [
+            Network::BaryonTestnetMock,
+            Network::Baryon,
+            Network::Main,
+            Network::TestnetMock,
+            Network::RegTest,
+        ] {
+            let mut parent = BlockHeader::genesis(network);
+            parent.timestamp = network.launch_date() + Timestamp::days(1);
+            let minimum = network.minimum_block_time();
+            for now in [
+                parent.timestamp - Timestamp::hours(1),
+                parent.timestamp - Timestamp::millis(1),
+                parent.timestamp,
+                parent.timestamp + minimum - Timestamp::millis(1),
+                parent.timestamp + minimum,
+                parent.timestamp + Timestamp::hours(1),
+            ] {
+                let expected = if network.is_baryon_family() {
+                    max(now, parent.timestamp + minimum)
+                } else {
+                    now
+                };
+                assert_eq!(
+                    expected,
+                    guess_timestamp(network, now, &parent),
+                    "{network}"
+                );
+            }
+        }
+    }
+
+    /// Baryon: the guesser gives its block the difficulty that rule 0.e and
+    /// the header check ask, in each state of the test network's switch,
+    /// around the reset interval and after a parent dated ahead of the clock
+    /// (docs/design/test-network.md).
+    #[test]
+    fn guesser_takes_the_difficulty_of_the_shared_rule() {
+        use neptune_consensus::block::difficulty_rule::with_baryon_testnet_mock_rule;
+        use neptune_primitives::network::DifficultyRule;
+
+        let network = Network::BaryonTestnetMock;
+        let mut parent = BlockHeader::genesis(network);
+        parent.height = 5u64.into();
+        parent.timestamp = network.launch_date() + Timestamp::days(1);
+        parent.difficulty = Difficulty::new([2 * 6000, 0, 0, 0, 0]);
+        let interval = Timestamp::millis(1_176_000);
+        let rule_0e = |timestamp: Timestamp| {
+            Block::difficulty_required_by_rule_0e(
+                network,
+                timestamp,
+                parent.timestamp,
+                parent.difficulty,
+                parent.height,
+            )
+        };
+        for rule in [
+            DifficultyRule::Controller,
+            DifficultyRule::ResetToGenesis { interval },
+        ] {
+            with_baryon_testnet_mock_rule(rule, || {
+                for elapsed in [
+                    Timestamp::millis(interval.to_millis() - 1),
+                    interval,
+                    Timestamp::millis(interval.to_millis() + 1),
+                    Timestamp::hours(1),
+                ] {
+                    let timestamp = parent.timestamp + elapsed;
+                    assert_eq!(
+                        rule_0e(timestamp),
+                        Some(difficulty_for_guess(network, timestamp, &parent, None)),
+                        "{rule:?} {elapsed}"
+                    );
+                }
+
+                // A parent dated ahead of the clock, or at it: the stamp is
+                // the earliest valid time, with the difficulty rule 0.e asks.
+                for now in [parent.timestamp - Timestamp::seconds(30), parent.timestamp] {
+                    let stamp = guess_timestamp(network, now, &parent);
+                    assert_eq!(parent.timestamp + network.minimum_block_time(), stamp);
+                    assert_eq!(
+                        rule_0e(stamp),
+                        Some(difficulty_for_guess(network, stamp, &parent, None)),
+                        "{rule:?}"
+                    );
+                }
+            });
+        }
+    }
+
+    /// Baryon: upstream's networks keep upstream's guesser difficulty, also
+    /// for a block dated before its parent or at its time.
+    #[test]
+    fn upstream_guesser_difficulty_is_unchanged() {
+        use neptune_primitives::difficulty_control::difficulty_control;
+
+        for network in [
+            Network::Main,
+            Network::TestnetMock,
+            Network::RegTest,
+            Network::Testnet(0),
+        ] {
+            let mut parent = BlockHeader::genesis(network);
+            parent.height = 5u64.into();
+            parent.timestamp = network.launch_date() + Timestamp::days(1);
+            for now in [
+                parent.timestamp - Timestamp::millis(1),
+                parent.timestamp,
+                parent.timestamp + network.target_block_interval(),
+                parent.timestamp + Timestamp::millis(1_176_000),
+                parent.timestamp + Timestamp::hours(1),
+            ] {
+                for override_target_block_interval in [None, Some(Timestamp::seconds(10))] {
+                    let upstream = if Block::should_reset_difficulty(network, now, parent.timestamp)
+                    {
+                        network.genesis_difficulty()
+                    } else {
+                        difficulty_control(
+                            now,
+                            parent.timestamp,
+                            parent.difficulty,
+                            override_target_block_interval
+                                .unwrap_or(network.target_block_interval()),
+                            parent.height,
+                        )
+                    };
+                    assert_eq!(
+                        upstream,
+                        difficulty_for_guess(network, now, &parent, override_target_block_interval),
+                        "{network} {now}"
+                    );
+                }
+            }
+        }
     }
 
     /// A test for difficulty reset logic, which occurs for the TestnetMock

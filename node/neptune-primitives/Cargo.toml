@@ -1,4 +1,5 @@
-# Modified by the Baryon project, 2026: homepage and repository point at Baryon.
+# Modified by the Baryon project, 2026: homepage and repository point at
+# Baryon; the feature rehearsal-genesis.
 
 [package]
 name = "neptune-primitives"
@@ -23,6 +24,13 @@ arbitrary-impls = [
 # exposes test-support constructors and proptest strategies (e.g.
 # `Network::arbitrary`, `Network::all_networks`) needed by downstream tests.
 test-helpers = ["arbitrary-impls"]
+
+# Baryon: a rehearsal build of the test network's launch. The test network
+# gets the launch date in milliseconds that the environment variable
+# BARYON_REHEARSAL_LAUNCH_MS holds at compile time (the build fails without
+# it), no bootstrap entry, and a data directory named
+# baryon-testnet-mock-rehearsal. Never in a release; off by default.
+rehearsal-genesis = []
 
 [dependencies]
 anyhow = "1.0"

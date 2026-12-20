@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the tests give `send` its fee, which
+// is now optional (public test network, default fee).
+
 mod common;
 
 use common::genesis_node::GenesisNode;
@@ -62,7 +65,7 @@ pub async fn alice_sends_to_self() -> anyhow::Result<()> {
         .send(
             vec![(alice_address, NativeCurrencyAmount::coins_from_str("2.45")?)],
             Default::default(),
-            NativeCurrencyAmount::zero(),
+            Some(NativeCurrencyAmount::zero()),
             Timestamp::now(),
             accept_lustrations,
         )
@@ -177,7 +180,7 @@ pub async fn alice_sends_to_bob(
         .send(
             vec![(bob_address, payment_amount)],
             Default::default(),
-            fee_amount,
+            Some(fee_amount),
             Timestamp::now(),
             accept_lustrations,
         )
@@ -313,7 +316,7 @@ pub async fn alice_sends_to_random_key() -> anyhow::Result<()> {
         .send(
             vec![(other_address.into(), payment_amount)],
             Default::default(),
-            fee_amount,
+            Some(fee_amount),
             Timestamp::now(),
             accept_lustrations,
         )
@@ -609,7 +612,7 @@ pub async fn alice_sends_time_locked_funds() -> anyhow::Result<()> {
                 OutputFormat::AddressAndAmount(bob_address, payment_amount_liquid),
             ],
             Default::default(),
-            fee_amount,
+            Some(fee_amount),
             Timestamp::now(),
             accept_lustrations,
         )
@@ -703,7 +706,7 @@ pub async fn alice_sends_time_locked_funds() -> anyhow::Result<()> {
                 payment_amount_liquid + payment_amount_timelocked,
             )],
             Default::default(),
-            fee_amount,
+            Some(fee_amount),
             Timestamp::now(),
             accept_lustrations,
         )
@@ -742,7 +745,7 @@ pub async fn alice_sends_time_locked_funds() -> anyhow::Result<()> {
                     .unwrap(),
             )],
             Default::default(),
-            fee_amount,
+            Some(fee_amount),
             one_year_later,
             accept_lustrations,
         )

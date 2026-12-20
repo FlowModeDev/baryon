@@ -1,6 +1,7 @@
 // Modified by the Baryon project, 2026: the mutator set after a
 // block and the block test helpers take the network (docs/design/emission.md,
-// 2.3).
+// 2.3); a test gives `send` its fee, which is now optional
+// (public test network, default fee).
 
 use std::sync::Arc;
 
@@ -592,7 +593,7 @@ async fn lustration_counter_errors() {
         .send(
             outputs,
             ChangePolicy::Burn,
-            fee,
+            Some(fee),
             timestamp,
             accept_lustrations,
         )

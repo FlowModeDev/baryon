@@ -1,9 +1,15 @@
+// Modified by the Baryon project, 2026: whether the address book and the
+// black list are loaded and saved, which `--ephemeral-peer-data` turns off;
+// the bootstrap entries the actor pins, the network's unless a test gives
+// others.
+
 use std::net::IpAddr;
 use std::path::PathBuf;
 
 use libp2p::Multiaddr;
 use neptune_primitives::network::Network;
 
+use super::address_book::baryon_bootstrap_addresses;
 use super::source_limits::SourceLimitsConfig;
 
 pub(crate) const DEFAULT_SUBDIRECTORY: &str = "network/";
@@ -37,6 +43,15 @@ pub(crate) struct NetworkConfig {
 
     /// Whether to offer relay reservations to peers behind NATs.
     pub(super) relay_server: bool,
+
+    /// Baryon: whether the address book and the black list are loaded from
+    /// and saved to their files. If not, they start empty and stay in memory
+    /// (`--ephemeral-peer-data`).
+    pub(super) persist_peer_data: bool,
+
+    /// Baryon: the bootstrap entries in place of the network's pinned ones;
+    /// `None`, the network's, unless a test gives others.
+    bootstrap_entries: Option<Vec<Multiaddr>>,
 }
 
 impl Default for NetworkConfig {
@@ -53,6 +68,8 @@ impl Default for NetworkConfig {
             source_limits: SourceLimitsConfig::default(),
             external_addresses: vec![],
             relay_server: true,
+            persist_peer_data: true,
+            bootstrap_entries: None,
         }
     }
 }
@@ -91,6 +108,30 @@ impl NetworkConfig {
     pub(crate) fn with_relay_server(mut self, enabled: bool) -> Self {
         self.relay_server = enabled;
         self
+    }
+
+    /// Baryon: whether the address book and the black list are loaded and
+    /// saved; true unless `--ephemeral-peer-data` is given.
+    pub(crate) fn with_persist_peer_data(mut self, persist: bool) -> Self {
+        self.persist_peer_data = persist;
+        self
+    }
+
+    /// Baryon: bootstrap entries in place of the network's pinned ones, for
+    /// tests while the compiled list is empty.
+    #[cfg(test)]
+    pub(crate) fn with_bootstrap_entries(mut self, entries: Vec<Multiaddr>) -> Self {
+        self.bootstrap_entries = Some(entries);
+        self
+    }
+
+    /// Baryon: the bootstrap entries that the actor pins and its address
+    /// book offers: the network's pinned ones (none on upstream's networks),
+    /// unless a test gave others.
+    pub(crate) fn bootstrap_entries(&self) -> Vec<Multiaddr> {
+        self.bootstrap_entries
+            .clone()
+            .unwrap_or_else(|| baryon_bootstrap_addresses(self.network))
     }
 
     /// Overwrite the `external_addresses` field.

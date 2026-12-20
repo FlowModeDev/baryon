@@ -1,3 +1,18 @@
+// Modified by the Baryon project, 2026: carries upstream neptune-core's
+// security fix e63ae5f2 of 2026-12-09, which stores no Kademlia records
+// from peers, from after v0.21.0; on the Baryon networks the Kademlia and
+// Identify protocol names carry the chain tag, the pinned bootstrap entries
+// are dialed like `--peer` entries unless `--restrict-peers-to-list` is given,
+// but evict no peer and back off when the seed keeps refusing them, and
+// under that flag the periodic check dials no peer from the address book
+// (docs/design/test-network.md); with `--ephemeral-peer-data` it neither
+// loads nor saves the address book and the black list, and drops expired
+// bans from memory; with `--no-bootstrap` it neither dials nor keeps the
+// pinned bootstrap entries; with `--evict-for-newcomers` a full node
+// disconnects a peer of the address prefix that holds the most peer slots to
+// admit a newcomer, at most once per interval and once per longer interval
+// for the newcomers of one prefix.
+
 use std::any::Any;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -16,6 +31,7 @@ use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::SwarmEvent;
 use libp2p::Multiaddr;
 use libp2p::PeerId;
+use neptune_consensus::block::chain_tag::chain_tag;
 use neptune_p2p::peer::handshake_data::HandshakeData;
 use neptune_p2p::peer::ConnectionRefusedReason;
 use neptune_p2p::peer::PeerMessage;
@@ -42,10 +58,12 @@ use crate::application::network::config::NetworkConfig;
 use crate::application::network::gateway::GatewayEvent;
 use crate::application::network::gateway::StreamGateway;
 use crate::application::network::handshake::WireEncoding;
+use crate::application::network::observed_ips::attributable_ip;
 use crate::application::network::observed_ips::ip_of;
 use crate::application::network::observed_ips::ObservedIps;
 use crate::application::network::overview::NetworkOverview;
 use crate::application::network::reachability::ReachabilityState;
+use crate::application::network::source_limits::Prefix;
 use crate::application::network::source_limits::SourceLimits;
 use crate::application::network::stack::NetworkStack;
 use crate::application::network::stack::NEPTUNE_PROTOCOL_STR;
@@ -165,6 +183,10 @@ pub(crate) struct NetworkActor {
     /// Curated list of banned IPs.
     black_list: BlackList,
 
+    /// Baryon: whether the address book and the black list are saved at
+    /// shutdown; false with `--ephemeral-peer-data`.
+    persist_peer_data: bool,
+
     /// Peer addresses passed through CLI.
     ///
     /// This dictionary maps addresses (specified in CLI arguments) to
@@ -173,6 +195,25 @@ pub(crate) struct NetworkActor {
     ///    on-going and has been since `since_timestamp`;
     ///  - `StickyPeer::Connected(peer_id)` when a connection was established.
     sticky_peers: HashMap<Multiaddr, StickyPeer>,
+
+    /// Baryon: the pinned bootstrap entries that are among the sticky peers,
+    /// on the Baryon networks without `--restrict-peers-to-list`; empty
+    /// otherwise (docs/design/test-network.md).
+    pinned_bootstrap_entries: Vec<Multiaddr>,
+
+    /// Baryon: for each pinned bootstrap entry, how many of its connections
+    /// in a row ended without a peer loop that a periodic check saw; see
+    /// `pinned_entry_after_disconnect`. Empty on upstream's networks.
+    pinned_entry_failures: HashMap<Multiaddr, u32>,
+
+    /// Baryon: when `--evict-for-newcomers` last disconnected a peer to
+    /// admit a newcomer; see `make_room_for_newcomer`.
+    last_eviction_for_newcomer: Option<std::time::Instant>,
+
+    /// Baryon: when `--evict-for-newcomers` last disconnected a peer for a
+    /// newcomer of each address prefix, within the last
+    /// `NEWCOMER_PREFIX_EVICTION_INTERVAL`; see `make_room_for_newcomer`.
+    newcomer_evictions_by_prefix: HashMap<Prefix, std::time::Instant>,
 
     /// Addresses dialed on request of the operator, until the dial succeeds
     /// or fails.
@@ -321,6 +362,25 @@ enum StickyPeer {
     Connected(PeerId),
 }
 
+/// Baryon: a peer that holds a peer-loop slot, as `--evict-for-newcomers`
+/// weighs it; see `NetworkActor::peer_to_evict_for_newcomer`.
+#[derive(Debug, Clone, Copy)]
+struct SlotHolder {
+    peer_id: PeerId,
+
+    /// The IP address of its direct connection; `None` for a peer reached
+    /// through a relay only, which belongs to no address prefix.
+    ip: Option<IpAddr>,
+
+    /// When its connection was established.
+    connected_at: SystemTime,
+
+    /// Whether it may be disconnected to admit a newcomer: it connected to
+    /// this node (inbound), and it is neither a `--peer` entry nor a pinned
+    /// bootstrap entry.
+    evictable: bool,
+}
+
 impl NetworkActor {
     /// Whether to keep the Actor's event loop running (true) or to shut it down
     /// gracefully (false).
@@ -356,12 +416,41 @@ impl NetworkActor {
     /// Number of relay reservations a NATted node holds at most.
     const MAX_RELAYS: usize = 5;
 
+    /// Baryon: with `--evict-for-newcomers`, the least time between two
+    /// peers disconnected to admit newcomers.
+    const NEWCOMER_EVICTION_INTERVAL: Duration = Duration::from_secs(10);
+
+    /// Baryon: with `--evict-for-newcomers`, the least time between two
+    /// peers disconnected for newcomers of one address prefix, so that a few
+    /// addresses cannot spend every eviction. It also bounds the record of
+    /// these evictions: one per `NEWCOMER_EVICTION_INTERVAL` at most, 60 in
+    /// all.
+    const NEWCOMER_PREFIX_EVICTION_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+    /// Baryon: how often, 50 ms apart, a newcomer's peer loop looks whether
+    /// the peer disconnected for it has left the connected peers before it
+    /// starts anyway: five seconds at most.
+    const DEPARTURE_CHECKS: u32 = 100;
+
     /// The Kademlia protocol for the given network, e.g.
     /// `/neptune/main/kad/1.0.0`. Naming the network keeps the DHTs of
     /// different networks apart, so that nodes only discover peers on their
     /// own network.
+    ///
+    /// Baryon: on the Baryon networks the name carries the chain tag too,
+    /// `/neptune/<network>/<tag>/kad/1.0.0`, so that nodes of another genesis
+    /// block or other rules keep apart (docs/design/test-network.md).
     fn kademlia_protocol(network: Network) -> libp2p::StreamProtocol {
-        libp2p::StreamProtocol::try_from_owned(format!("{NEPTUNE_PROTOCOL_STR}{network}/kad/1.0.0"))
+        Self::kademlia_protocol_with_tag(network, chain_tag(network).as_deref())
+    }
+
+    /// Baryon: [`Self::kademlia_protocol`] with the chain tag given.
+    fn kademlia_protocol_with_tag(network: Network, tag: Option<&str>) -> libp2p::StreamProtocol {
+        let name = match tag {
+            None => format!("{NEPTUNE_PROTOCOL_STR}{network}/kad/1.0.0"),
+            Some(tag) => format!("{NEPTUNE_PROTOCOL_STR}{network}/{tag}/kad/1.0.0"),
+        };
+        libp2p::StreamProtocol::try_from_owned(name)
             .expect("network names form valid protocol names")
     }
 
@@ -470,6 +559,9 @@ impl NetworkActor {
         let mut kad_config = libp2p::kad::Config::new(Self::kademlia_protocol(network));
         kad_config.set_max_packet_size(256 * 1024);
 
+        // Store no records from peers. Kademlia serves peer discovery only.
+        kad_config.set_record_filtering(libp2p::kad::StoreInserts::FilterBoth);
+
         // Build Swarm
         let upgraded_peers = Arc::new(Mutex::new(HashSet::new()));
         let upgraded_peers_clone = upgraded_peers.clone();
@@ -542,9 +634,14 @@ impl NetworkActor {
             swarm.add_external_address(external_address);
         }
 
+        // Baryon: with `--ephemeral-peer-data` the address book and the black
+        // list start empty, apart from the bans given on the command line,
+        // and no file is read.
+        let persist_peer_data = config.persist_peer_data;
+
         // Load or build address book
         let address_book_file = config.address_book_file();
-        let address_book =
+        let address_book = if persist_peer_data {
             AddressBook::load_or_new(network, &address_book_file).unwrap_or_else(|e| {
                 // If loading fails, assume address book is corrupted; just make
                 // a new one.
@@ -553,25 +650,60 @@ impl NetworkActor {
                     address_book_file.to_string_lossy()
                 );
                 AddressBook::new_empty(network, address_book_file)
-            });
+            })
+        } else {
+            AddressBook::new_empty(network, address_book_file)
+        };
+
+        // Baryon: the address book offers the configured bootstrap entries,
+        // the network's pinned ones; with `--no-bootstrap` none.
+        let no_bootstrap = global_state_lock.cli().no_bootstrap;
+        let bootstrap_entries = config.bootstrap_entries();
+        let address_book = if no_bootstrap {
+            address_book.without_bootstrap_entries()
+        } else {
+            address_book.with_bootstrap_entries(bootstrap_entries.clone())
+        };
 
         // Load or build black list
         let black_list_file = config.blacklist_file();
-        let black_list = BlackList::load_or_new(&black_list_file)
-            .unwrap_or_else(|e| {
-                tracing::warn!(
-                    "Failed to load blacklist from '{}': {e}.",
-                    black_list_file.to_string_lossy()
-                );
-                BlackList::new(black_list_file)
-            })
-            .with_ephemeral_bans(config.banned_ips());
+        let black_list = if persist_peer_data {
+            BlackList::load_or_new(&black_list_file)
+                .unwrap_or_else(|e| {
+                    tracing::warn!(
+                        "Failed to load blacklist from '{}': {e}.",
+                        black_list_file.to_string_lossy()
+                    );
+                    BlackList::new(black_list_file)
+                })
+                .with_ephemeral_bans(config.banned_ips())
+        } else {
+            BlackList::new(black_list_file).with_ephemeral_bans(config.banned_ips())
+        };
 
-        let sticky_peers = config
+        let mut sticky_peers: HashMap<Multiaddr, StickyPeer> = config
             .sticky_peers
             .iter()
             .map(|ma| (ma.clone(), StickyPeer::None))
             .collect();
+
+        // Baryon: unless `--restrict-peers-to-list` is given, the pinned
+        // bootstrap entries are dialed like `--peer` entries: always, again
+        // with the same back-off, and with a peer loop even at capacity. They
+        // evict no peer for it, and back off as well when their connections
+        // keep ending without a peer loop (docs/design/test-network.md).
+        // With `--no-bootstrap`, none of them.
+        let pinned_bootstrap_entries = Self::pinned_bootstrap_entries_to_dial(
+            bootstrap_entries,
+            global_state_lock.cli().restrict_peers_to_list,
+            no_bootstrap,
+            *swarm.local_peer_id(),
+        );
+        for address in &pinned_bootstrap_entries {
+            sticky_peers
+                .entry(address.clone())
+                .or_insert(StickyPeer::None);
+        }
 
         let reachability_state = config
             .external_addresses()
@@ -594,7 +726,12 @@ impl NetworkActor {
             relays: HashMap::new(),
             active_listeners: vec![],
             black_list,
+            persist_peer_data,
             sticky_peers,
+            pinned_bootstrap_entries,
+            pinned_entry_failures: HashMap::new(),
+            last_eviction_for_newcomer: None,
+            newcomer_evictions_by_prefix: HashMap::new(),
             pending_manual_dials: HashSet::new(),
             relay_servers: HashSet::new(),
             max_num_peers,
@@ -612,8 +749,150 @@ impl NetworkActor {
         })
     }
 
+    /// The Identify protocol version of the given network, e.g.
+    /// `/neptune/-main`. A peer with another one is disconnected.
+    ///
+    /// Baryon: on the Baryon networks it carries the chain tag too,
+    /// `/neptune/-<network>-<tag>` (docs/design/test-network.md).
     pub(crate) fn protocol_version(network: Network) -> String {
-        format!("{NEPTUNE_PROTOCOL_STR}-{network}")
+        Self::protocol_version_with_tag(network, chain_tag(network).as_deref())
+    }
+
+    /// Baryon: [`Self::protocol_version`] with the chain tag given.
+    fn protocol_version_with_tag(network: Network, tag: Option<&str>) -> String {
+        match tag {
+            None => format!("{NEPTUNE_PROTOCOL_STR}-{network}"),
+            Some(tag) => format!("{NEPTUNE_PROTOCOL_STR}-{network}-{tag}"),
+        }
+    }
+
+    /// Baryon: whether the periodic check may dial peers from the address
+    /// book (and on upstream's networks their bootstrap list) while the node
+    /// has no connection. Upstream's rule, kept on upstream's networks: only
+    /// when no `--peer` entry is given. On the Baryon networks also never
+    /// under `--restrict-peers-to-list`, which promises to dial no other
+    /// peer; and the pinned bootstrap entries, which are dialed as sticky
+    /// peers there, do not count as `--peer` entries
+    /// (docs/design/test-network.md).
+    fn may_dial_address_book_when_isolated(
+        network: Network,
+        restrict_peers_to_list: bool,
+        has_peer_entries: bool,
+    ) -> bool {
+        if network.is_baryon_family() && restrict_peers_to_list {
+            return false;
+        }
+
+        !has_peer_entries
+    }
+
+    /// Baryon: the pinned bootstrap entries that join the sticky peers: none
+    /// under `--restrict-peers-to-list` or `--no-bootstrap`, and never one
+    /// that names this node itself, which the seed node would otherwise dial.
+    fn pinned_bootstrap_entries_to_dial(
+        entries: Vec<Multiaddr>,
+        restrict_peers_to_list: bool,
+        no_bootstrap: bool,
+        local_peer_id: PeerId,
+    ) -> Vec<Multiaddr> {
+        if restrict_peers_to_list || no_bootstrap {
+            return vec![];
+        }
+
+        entries
+            .into_iter()
+            .filter(|address| {
+                !matches!(
+                    address.iter().last(),
+                    Some(libp2p::multiaddr::Protocol::P2p(peer_id)) if peer_id == local_peer_id
+                )
+            })
+            .collect()
+    }
+
+    /// Baryon: whether an address that the address book offers for dialing is
+    /// left out on the Baryon networks: a sticky peer (a `--peer` entry or a
+    /// pinned bootstrap entry) at the same address is dialed as such instead,
+    /// and an entry that names this node itself (on the seed node) is not
+    /// dialed at all. Never on upstream's networks.
+    fn is_dialed_otherwise(&self, address: &Multiaddr) -> bool {
+        if !self.global_state_lock.cli().network.is_baryon_family() {
+            return false;
+        }
+
+        let names_this_node = matches!(
+            address.iter().last(),
+            Some(libp2p::multiaddr::Protocol::P2p(peer_id)) if peer_id == *self.swarm.local_peer_id()
+        );
+        names_this_node || Self::is_sticky_address(self.sticky_peers.keys(), address)
+    }
+
+    /// Baryon: whether `address` is the address of one of `sticky_addresses`,
+    /// with or without a trailing peer id on either side. The address book's
+    /// addresses end in a peer id on the Baryon networks, and a `--peer`
+    /// entry may not.
+    fn is_sticky_address<'a>(
+        mut sticky_addresses: impl Iterator<Item = &'a Multiaddr>,
+        address: &Multiaddr,
+    ) -> bool {
+        let address = Self::without_peer_id(address);
+        sticky_addresses.any(|sticky| Self::without_peer_id(sticky) == address)
+    }
+
+    /// Baryon: `address` without its trailing peer id, if it has one.
+    fn without_peer_id(address: &Multiaddr) -> Multiaddr {
+        let mut address = address.clone();
+        let ends_in_peer_id = matches!(
+            address.iter().last(),
+            Some(libp2p::multiaddr::Protocol::P2p(_))
+        );
+        if ends_in_peer_id {
+            address.pop();
+        }
+
+        address
+    }
+
+    /// Baryon: whether a new connection to a sticky peer at `address`, at
+    /// capacity, evicts the longest-lived peer to make room: for a `--peer`
+    /// entry, as upstream does, but never for a pinned bootstrap entry. That
+    /// connection may yet be refused, by a full seed or by a seed on another
+    /// chain, and an eviction for it would cost a good peer each time. A
+    /// pinned entry takes its peer loop beyond the limit instead, as every
+    /// sticky peer may (docs/design/test-network.md).
+    fn sticky_peer_evicts(
+        address: &Multiaddr,
+        is_sticky: bool,
+        pinned_bootstrap_entries: &[Multiaddr],
+    ) -> bool {
+        is_sticky && !pinned_bootstrap_entries.contains(address)
+    }
+
+    /// Baryon: the state that a pinned bootstrap entry takes when its
+    /// connection has ended, after `failures` earlier connections of it in a
+    /// row that ended without a peer loop, and whether to dial it at once.
+    /// After one such connection it is dialed again at once, as a `--peer`
+    /// entry is; after more in a row it waits as a failing dial does, two
+    /// minutes and doubling up to an hour, so that a seed that refuses this
+    /// node, being full or on another chain, is not dialed every 30 seconds
+    /// (docs/design/test-network.md).
+    fn pinned_entry_after_disconnect(failures: u32, now: SystemTime) -> (StickyPeer, bool) {
+        match failures.checked_sub(1) {
+            None => (
+                StickyPeer::Dialing {
+                    since: now,
+                    num_attempts: 0,
+                },
+                true,
+            ),
+            Some(num_attempts) => (
+                StickyPeer::Dialing {
+                    since: now,
+                    num_attempts,
+                },
+                false,
+            ),
+        }
     }
 
     /// Start listening for incoming libp2p connections.
@@ -650,6 +929,7 @@ impl NetworkActor {
             .select_initial_peers(10)
             .into_iter()
             .filter(|address| self.accepts_local_addresses || !Self::is_local_address(address))
+            .filter(|address| !self.is_dialed_otherwise(address))
             .collect_vec();
         tracing::debug!("Dialing {} initial peers.", initial_peers.len());
         for address in initial_peers {
@@ -763,6 +1043,12 @@ impl NetworkActor {
                 _ = check_sticky_peers.tick() => {
                     self.swarm.behaviour_mut().source_limits.prune();
 
+                    // Baryon: with `--ephemeral-peer-data` no address stays
+                    // in memory after its ban ends.
+                    if !self.persist_peer_data {
+                        self.black_list.forget_expired_and_excess_bans();
+                    }
+
 
                     // Determine which sticky peers to re-dial. A peer that
                     // keeps failing is retried with exponential back-off,
@@ -785,12 +1071,30 @@ impl NetworkActor {
                                 }
                             }
                             StickyPeer::Connected(peer_id) => {
+                                // Baryon: a pinned bootstrap entry whose peer
+                                // loop runs is forgiven its earlier failures.
+                                let is_pinned = self.pinned_bootstrap_entries.contains(multiaddr);
+                                if is_pinned && self.upgraded_peers.lock().unwrap().contains(&peer_id) {
+                                    self.pinned_entry_failures.remove(multiaddr);
+                                }
+
                                 // Verify that the peer id is connected, and if
                                 // not, re-dial.
                                 if !self.active_connections.contains_key(&peer_id) {
                                     tracing::warn!(%peer_id, %multiaddr, "Sticky peer disconnected; attempting to re-establish connection..");
-                                    *sticky_peer = StickyPeer::Dialing { since: now, num_attempts: 0 };
-                                    dials.push(multiaddr.clone());
+                                    if is_pinned {
+                                        // Baryon: see `pinned_entry_after_disconnect`.
+                                        let failures = self.pinned_entry_failures.entry(multiaddr.clone()).or_insert(0);
+                                        let (state, dial_now) = Self::pinned_entry_after_disconnect(*failures, now);
+                                        *failures = failures.saturating_add(1);
+                                        *sticky_peer = state;
+                                        if dial_now {
+                                            dials.push(multiaddr.clone());
+                                        }
+                                    } else {
+                                        *sticky_peer = StickyPeer::Dialing { since: now, num_attempts: 0 };
+                                        dials.push(multiaddr.clone());
+                                    }
                                 }
                             }
                         }
@@ -798,12 +1102,23 @@ impl NetworkActor {
 
                     // If we are not connected to anyone, and if there are not
                     // sticky peers, then dial initial peers from address book.
-                    if self.sticky_peers.is_empty() && self.active_connections.is_empty() {
+                    // Baryon: see `may_dial_address_book_when_isolated`.
+                    let has_peer_entries = self
+                        .sticky_peers
+                        .keys()
+                        .any(|address| !self.pinned_bootstrap_entries.contains(address));
+                    let may_dial_address_book = Self::may_dial_address_book_when_isolated(
+                        self.global_state_lock.cli().network,
+                        self.global_state_lock.cli().restrict_peers_to_list,
+                        has_peer_entries,
+                    );
+                    if may_dial_address_book && self.active_connections.is_empty() {
                         dials.extend(
                             self.address_book
                                 .select_initial_peers(3)
                                 .into_iter()
-                                .filter(|address| self.accepts_local_addresses || !Self::is_local_address(address)),
+                                .filter(|address| self.accepts_local_addresses || !Self::is_local_address(address))
+                                .filter(|address| !self.is_dialed_otherwise(address)),
                         );
                     }
 
@@ -1171,8 +1486,13 @@ impl NetworkActor {
                 }
 
                 // Make room for a user-defined peer.
-                let is_wanted = self.sticky_peers.contains_key(&address)
-                    || self.pending_manual_dials.remove(&address);
+                // Baryon: not for a pinned bootstrap entry; see
+                // `sticky_peer_evicts`.
+                let is_wanted = Self::sticky_peer_evicts(
+                    &address,
+                    self.sticky_peers.contains_key(&address),
+                    &self.pinned_bootstrap_entries,
+                ) || self.pending_manual_dials.remove(&address);
                 if is_wanted && self.upgraded_peers.lock().unwrap().len() >= self.max_num_peers {
                     tracing::info!(%address, "At peer capacity; evicting a peer for a requested one.");
                     self.disconnect_from_longest_lived_peer();
@@ -1728,7 +2048,16 @@ impl NetworkActor {
 
         // Refuse a peer loop beyond the limit, but keep the connection: it
         // serves Identify and Kademlia until it idles out.
-        if !is_sticky && self.upgraded_peers.lock().unwrap().len() >= self.max_num_peers {
+        // Baryon: with `--evict-for-newcomers` a full node may make room for a
+        // peer that connected to it; see `make_room_for_newcomer`.
+        let at_capacity =
+            !is_sticky && self.upgraded_peers.lock().unwrap().len() >= self.max_num_peers;
+        let made_room_by_evicting = if at_capacity && inbound {
+            self.make_room_for_newcomer(&address)
+        } else {
+            None
+        };
+        if at_capacity && made_room_by_evicting.is_none() {
             tracing::debug!(peer = %peer_id, "Refusing peer loop: maximum number of peers reached.");
             let mut peer_stream = bridge_libp2p_stream(stream, encoding);
             let patience =
@@ -1767,6 +2096,7 @@ impl NetworkActor {
             stream,
             inbound,
             from_main_rx,
+            made_room_by_evicting,
         ) {
             // Notify the rest of the application that a peer is ready.
             let _ = self
@@ -2064,6 +2394,12 @@ impl NetworkActor {
                         self.black_list.ban(ip);
                     }
                 }
+
+                // Baryon: with `--ephemeral-peer-data` the black list stays
+                // in memory for the whole run; keep it bounded.
+                if !self.persist_peer_data {
+                    self.black_list.forget_expired_and_excess_bans();
+                }
             }
 
             NetworkActorCommand::Unban(ip_addr) => {
@@ -2105,14 +2441,17 @@ impl NetworkActor {
                 // will now be 'Denied'.
                 self.max_num_peers = 0;
 
-                // Save the address book.
-                if let Err(e) = self.address_book.save_to_disk() {
-                    tracing::warn!("Failed to persist address book: {e}.");
-                }
+                // Baryon: with `--ephemeral-peer-data` neither is saved.
+                if self.persist_peer_data {
+                    // Save the address book.
+                    if let Err(e) = self.address_book.save_to_disk() {
+                        tracing::warn!("Failed to persist address book: {e}.");
+                    }
 
-                // Save the black list.
-                if let Err(e) = self.black_list.save_to_disk() {
-                    tracing::warn!("Failed to persist black list: {e}.")
+                    // Save the black list.
+                    if let Err(e) = self.black_list.save_to_disk() {
+                        tracing::warn!("Failed to persist black list: {e}.")
+                    }
                 }
 
                 // Break connections.
@@ -2373,6 +2712,11 @@ impl NetworkActor {
     ///
     /// The task terminates automatically if the stream is closed or a shutdown
     /// signal is received from the main loop.
+    ///
+    /// Baryon: with `evicted_for_it`, the peer that `--evict-for-newcomers`
+    /// disconnected to make room, the peer loop starts once that peer has
+    /// left the connected peers, which the loop counts against the maximum;
+    /// see [`Self::wait_until_departed`].
     #[expect(clippy::too_many_arguments)]
     fn spawn_peer_loop(
         &mut self,
@@ -2384,6 +2728,7 @@ impl NetworkActor {
         raw_stream: libp2p::Stream,
         inbound: bool,
         from_main_rx: tokio::sync::broadcast::Receiver<MainToPeerTask>,
+        evicted_for_it: Option<PeerId>,
     ) -> Option<JoinHandle<()>> {
         // Keep track of which peers get upgraded connections. Prevent same
         // peer from getting upgraded multiple times.
@@ -2423,7 +2768,13 @@ impl NetworkActor {
 
         let upgraded = self.upgraded_peers.clone();
         let command_tx = self.command_tx.clone();
+        let departure = evicted_for_it.map(|evicted| (self.global_state_lock.clone(), evicted));
         Some(tokio::spawn(async move {
+            // Baryon: see `make_room_for_newcomer`.
+            if let Some((global_state_lock, evicted)) = departure {
+                Self::wait_until_departed(&global_state_lock, evicted).await;
+            }
+
             // Because 'peer_stream' implements Sink + Stream + Unpin,
             // and we have the broadcast receiver, this just works.
             let refused = match peer_loop_handler
@@ -2524,25 +2875,207 @@ impl NetworkActor {
 
         if let Some(peer_id) = oldest_peer {
             tracing::debug!(%peer_id, "Disconnecting from longest-lived peer.");
-
-            // Tell its peer loop, which does not wake up when the connection
-            // closes under it.
-            let _ = self
-                .main_to_peer_broadcast
-                .send(MainToPeerTask::Disconnect(peer_id));
-
-            // Signal the swarm to drop the connection
-            if self.swarm.disconnect_peer_id(peer_id).is_err() {
-                tracing::warn!(%peer_id, "Attempted to disconnect peer, but it was already gone.");
-            }
-
-            // We forget it immediately so the counts are accurate for any
-            // admission happening in the same tick.
-            self.active_connections.remove(&peer_id);
-            self.upgraded_peers.lock().unwrap().remove(&peer_id);
+            self.disconnect_to_make_room(peer_id);
         } else {
             tracing::debug!("No peers available to disconnect from.");
         }
+    }
+
+    /// Disconnect from a peer that has a peer loop, to make room for another
+    /// peer loop. The peer is forgotten even if the
+    /// [Swarm](libp2p::Swarm) fails to perform the physical disconnect.
+    ///
+    /// Baryon: the body of [`Self::disconnect_from_longest_lived_peer`],
+    /// unchanged, so that [`Self::make_room_for_newcomer`] disconnects the
+    /// same way.
+    fn disconnect_to_make_room(&mut self, peer_id: PeerId) {
+        // Tell its peer loop, which does not wake up when the connection
+        // closes under it.
+        let _ = self
+            .main_to_peer_broadcast
+            .send(MainToPeerTask::Disconnect(peer_id));
+
+        // Signal the swarm to drop the connection
+        if self.swarm.disconnect_peer_id(peer_id).is_err() {
+            tracing::warn!(%peer_id, "Attempted to disconnect peer, but it was already gone.");
+        }
+
+        // We forget it immediately so the counts are accurate for any
+        // admission happening in the same tick.
+        self.active_connections.remove(&peer_id);
+        self.upgraded_peers.lock().unwrap().remove(&peer_id);
+    }
+
+    /// Baryon: with `--evict-for-newcomers`, which only the Baryon networks
+    /// accept, makes room at a full node for a newcomer that connected to it
+    /// at `newcomer_addresses`: disconnects the peer that
+    /// [`Self::peer_to_evict_for_newcomer`] picks, at most once every
+    /// [`Self::NEWCOMER_EVICTION_INTERVAL`], and for newcomers of one address
+    /// prefix at most once every [`Self::NEWCOMER_PREFIX_EVICTION_INTERVAL`].
+    /// Returns the peer disconnected; `None` without the flag, for a
+    /// newcomer reached through a relay only, or when no peer may make room.
+    fn make_room_for_newcomer(
+        &mut self,
+        newcomer_addresses: &HashMap<libp2p::swarm::ConnectionId, Multiaddr>,
+    ) -> Option<PeerId> {
+        if !self.global_state_lock.cli().evict_for_newcomers {
+            return None;
+        }
+
+        let now = std::time::Instant::now();
+        if !Self::newcomer_eviction_is_due(self.last_eviction_for_newcomer, now) {
+            return None;
+        }
+
+        let newcomer_ip = newcomer_addresses.values().find_map(attributable_ip)?;
+        let newcomer_prefix = Prefix::of(newcomer_ip);
+        if !Self::prefix_eviction_is_due(&self.newcomer_evictions_by_prefix, newcomer_prefix, now) {
+            return None;
+        }
+
+        let evicted = Self::peer_to_evict_for_newcomer(newcomer_ip, &self.slot_holders())?;
+
+        tracing::info!(
+            peer = %evicted,
+            "All peer slots are taken; disconnecting a peer of the address prefix that holds the most of them, to admit a newcomer."
+        );
+        self.disconnect_to_make_room(evicted);
+        self.last_eviction_for_newcomer = Some(now);
+        self.newcomer_evictions_by_prefix.retain(|_prefix, at| {
+            now.saturating_duration_since(*at) < Self::NEWCOMER_PREFIX_EVICTION_INTERVAL
+        });
+        self.newcomer_evictions_by_prefix
+            .insert(newcomer_prefix, now);
+
+        Some(evicted)
+    }
+
+    /// Baryon: whether `--evict-for-newcomers` may disconnect a peer again at
+    /// `now` for a newcomer of `prefix`, given when it last did so for a
+    /// newcomer of each prefix. A newcomer that leaves soon after does not
+    /// shorten the wait of its prefix.
+    fn prefix_eviction_is_due(
+        evictions_by_prefix: &HashMap<Prefix, std::time::Instant>,
+        prefix: Prefix,
+        now: std::time::Instant,
+    ) -> bool {
+        evictions_by_prefix.get(&prefix).is_none_or(|previous| {
+            now.saturating_duration_since(*previous) >= Self::NEWCOMER_PREFIX_EVICTION_INTERVAL
+        })
+    }
+
+    /// Baryon: whether `--evict-for-newcomers` may disconnect a peer again at
+    /// `now`, after its last eviction at `last_eviction`.
+    fn newcomer_eviction_is_due(
+        last_eviction: Option<std::time::Instant>,
+        now: std::time::Instant,
+    ) -> bool {
+        last_eviction.is_none_or(|previous| {
+            now.saturating_duration_since(previous) >= Self::NEWCOMER_EVICTION_INTERVAL
+        })
+    }
+
+    /// Baryon: the peers that hold a peer-loop slot, as
+    /// [`Self::peer_to_evict_for_newcomer`] weighs them. Whether a peer
+    /// connected to this node is read from its entry among the connected
+    /// peers; one without an entry yet, its loop just started, is not
+    /// evictable.
+    fn slot_holders(&self) -> Vec<SlotHolder> {
+        let upgraded_peers = self.upgraded_peers.lock().unwrap().clone();
+        let inbound_peers: HashSet<PeerId> =
+            self.global_state_lock.peers().with_connected(|connected| {
+                connected
+                    .iter()
+                    .filter(|(_, peer_info)| peer_info.connection_is_inbound())
+                    .map(|(peer_id, _)| *peer_id)
+                    .collect()
+            });
+
+        self.active_connections
+            .iter()
+            .filter(|(peer_id, _)| upgraded_peers.contains(peer_id))
+            .map(|(peer_id, (connected_at, addresses))| SlotHolder {
+                peer_id: *peer_id,
+                ip: addresses.values().find_map(attributable_ip),
+                connected_at: *connected_at,
+                evictable: inbound_peers.contains(peer_id)
+                    && !self.is_sticky_peer(*peer_id, addresses),
+            })
+            .collect()
+    }
+
+    /// Baryon: whether a connected peer is one that this node keeps: a
+    /// `--peer` entry or a pinned bootstrap entry, recognised by the address
+    /// of one of its connections, by the peer id that an entry ends in, or
+    /// by the peer id found at an entry's address.
+    fn is_sticky_peer(
+        &self,
+        peer_id: PeerId,
+        addresses: &HashMap<libp2p::swarm::ConnectionId, Multiaddr>,
+    ) -> bool {
+        let at_sticky_address = addresses
+            .values()
+            .any(|address| Self::is_sticky_address(self.sticky_peers.keys(), address));
+        let named_by_sticky_entry = self.sticky_peers.iter().any(|(address, state)| {
+            matches!(state, StickyPeer::Connected(known) if *known == peer_id)
+                || matches!(
+                    address.iter().last(),
+                    Some(libp2p::multiaddr::Protocol::P2p(named)) if named == peer_id
+                )
+        });
+
+        at_sticky_address || named_by_sticky_entry
+    }
+
+    /// Baryon: the peer that a full node with `--evict-for-newcomers`
+    /// disconnects to admit a newcomer from `newcomer_ip`, if any.
+    ///
+    /// The slot holders with a direct connection are counted per address
+    /// prefix, /24 for IPv4 and /64 for IPv6, as the per-prefix connection
+    /// limits count them. The peer to evict is the longest-connected
+    /// evictable one of the prefix with the most slot holders among those
+    /// that have an evictable one. It is evicted only if the newcomer's
+    /// prefix, with the newcomer, would then hold fewer slots than that
+    /// prefix without it: `newcomer + 1 < holders - 1`. So peers of one
+    /// prefix never take each other's slots, and two prefixes never trade a
+    /// slot back and forth.
+    fn peer_to_evict_for_newcomer(newcomer_ip: IpAddr, holders: &[SlotHolder]) -> Option<PeerId> {
+        let mut holders_per_prefix: HashMap<Prefix, usize> = HashMap::new();
+        for ip in holders.iter().filter_map(|holder| holder.ip) {
+            *holders_per_prefix.entry(Prefix::of(ip)).or_default() += 1;
+        }
+        let holders_of = |prefix: &Prefix| holders_per_prefix.get(prefix).copied().unwrap_or(0);
+
+        let (prefix, candidate) = holders
+            .iter()
+            .filter(|holder| holder.evictable)
+            .filter_map(|holder| Some((Prefix::of(holder.ip?), holder)))
+            .max_by(|(prefix_a, a), (prefix_b, b)| {
+                holders_of(prefix_a)
+                    .cmp(&holders_of(prefix_b))
+                    .then_with(|| b.connected_at.cmp(&a.connected_at))
+            })?;
+
+        let newcomer_prefix_holders = holders_of(&Prefix::of(newcomer_ip));
+        (newcomer_prefix_holders + 2 < holders_of(&prefix)).then_some(candidate.peer_id)
+    }
+
+    /// Baryon: waits until `peer_id`, disconnected to make room for a
+    /// newcomer, has left the connected peers, checking every 50 ms up to
+    /// [`Self::DEPARTURE_CHECKS`] times. Its peer loop leaves them once it
+    /// has seen the disconnect, and the newcomer's peer loop, which counts
+    /// them against the maximum, would otherwise be refused.
+    async fn wait_until_departed(global_state_lock: &GlobalStateLock, peer_id: PeerId) {
+        for _ in 0..Self::DEPARTURE_CHECKS {
+            let present = global_state_lock
+                .peers()
+                .with_connected(|connected| connected.contains_key(&peer_id));
+            if !present {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tracing::debug!(%peer_id, "The peer disconnected for a newcomer is still connected; starting the newcomer's peer loop anyway.");
     }
 
     /// Informs the swarm about a new external address, if allowed.
@@ -2713,6 +3246,7 @@ mod tests {
 
     use super::*;
     use crate::application::config::cli_args;
+    use crate::application::network::address_book::baryon_bootstrap_addresses;
     use crate::tests::shared::files::unit_test_path;
     use crate::tests::shared::globalstate::mock_genesis_global_state;
 
@@ -2737,8 +3271,23 @@ mod tests {
         }
     }
 
+    /// The network of [`test_actor`]. Baryon: regtest, which has no
+    /// bootstrap list, so that a test that runs the actor dials no real
+    /// network.
+    const TEST_ACTOR_NETWORK: Network = Network::RegTest;
+
     async fn test_actor() -> NetworkActor {
-        let network = Network::Main;
+        let config = NetworkConfig::default()
+            .with_network(TEST_ACTOR_NETWORK)
+            .with_subdirectory(unit_test_path());
+
+        test_actor_with_config(config).await
+    }
+
+    /// A test actor on [`TEST_ACTOR_NETWORK`] with the given network
+    /// configuration.
+    async fn test_actor_with_config(config: NetworkConfig) -> NetworkActor {
+        let network = TEST_ACTOR_NETWORK;
         let cli = cli_args::Args {
             network,
             ..Default::default()
@@ -2750,10 +3299,6 @@ mod tests {
         let (main_to_peer_broadcast_tx, _) = broadcast::channel(16);
         let (channels, _command_tx, _event_rx) =
             NetworkActorChannels::setup(peer_task_to_main_tx, main_to_peer_broadcast_tx);
-
-        let config = NetworkConfig::default()
-            .with_network(network)
-            .with_subdirectory(unit_test_path());
 
         NetworkActor::new(
             Keypair::generate_ed25519(),
@@ -2835,11 +3380,813 @@ mod tests {
         }
     }
 
+    /// Baryon: the configuration of a test actor whose peer data files are in
+    /// `subdirectory`.
+    fn peer_data_config(subdirectory: &std::path::Path, persist_peer_data: bool) -> NetworkConfig {
+        NetworkConfig::default()
+            .with_network(TEST_ACTOR_NETWORK)
+            .with_subdirectory(subdirectory.to_path_buf())
+            .with_persist_peer_data(persist_peer_data)
+    }
+
+    /// Baryon: a known peer for the address book of a test.
+    fn record_a_peer(address_book: &mut AddressBook) {
+        address_book.insert_or_update(
+            PeerId::random(),
+            vec!["/ip4/203.0.113.7/tcp/9801".parse().unwrap()],
+            "neptune-cash/0.0.0".to_string(),
+            "/neptune/-regtest".to_string(),
+            vec![],
+        );
+    }
+
+    /// Baryon: an actor that does not persist peer data
+    /// (`--ephemeral-peer-data`) saves neither the address book nor the
+    /// black list at shutdown; one that does saves both.
+    #[tokio::test]
+    async fn shutdown_saves_no_peer_data_unless_it_persists() {
+        for persist_peer_data in [true, false] {
+            let subdirectory = unit_test_path();
+            std::fs::create_dir_all(&subdirectory).unwrap();
+            let config = peer_data_config(&subdirectory, persist_peer_data);
+            let address_book_file = config.address_book_file();
+            let black_list_file = config.blacklist_file();
+
+            let mut actor = test_actor_with_config(config).await;
+            record_a_peer(&mut actor.address_book);
+            actor.black_list.ban("203.0.113.8".parse().unwrap());
+            assert!(!actor.address_book.is_empty());
+
+            let keep_alive = actor
+                .handle_command(NetworkActorCommand::Shutdown)
+                .await
+                .unwrap();
+            assert_eq!(!NetworkActor::KEEP_ALIVE, keep_alive);
+
+            assert_eq!(
+                persist_peer_data,
+                address_book_file.exists(),
+                "address book, persist_peer_data: {persist_peer_data}"
+            );
+            assert_eq!(
+                persist_peer_data,
+                black_list_file.exists(),
+                "black list, persist_peer_data: {persist_peer_data}"
+            );
+        }
+    }
+
+    /// Baryon: an actor that does not persist peer data reads neither file,
+    /// and keeps the bans given on the command line.
+    #[tokio::test]
+    async fn an_actor_that_does_not_persist_peer_data_loads_no_peer_files() {
+        let subdirectory = unit_test_path();
+        std::fs::create_dir_all(&subdirectory).unwrap();
+        let banned: IpAddr = "203.0.113.8".parse().unwrap();
+        let banned_on_the_command_line: IpAddr = "198.51.100.9".parse().unwrap();
+        let config = |persist_peer_data| {
+            peer_data_config(&subdirectory, persist_peer_data)
+                .with_cli_bans(vec!["/ip4/198.51.100.9".parse().unwrap()])
+        };
+
+        let mut stored_book =
+            AddressBook::new_empty(TEST_ACTOR_NETWORK, config(true).address_book_file());
+        record_a_peer(&mut stored_book);
+        stored_book.save_to_disk().unwrap();
+        let mut stored_list = BlackList::new(config(true).blacklist_file());
+        stored_list.ban(banned);
+        stored_list.save_to_disk().unwrap();
+
+        let persisting = test_actor_with_config(config(true)).await;
+        assert_eq!(1, persisting.address_book.len());
+        assert!(persisting.black_list.is_banned(&banned));
+
+        let ephemeral = test_actor_with_config(config(false)).await;
+        assert!(ephemeral.address_book.is_empty());
+        assert!(!ephemeral.black_list.is_banned(&banned));
+        assert!(
+            ephemeral.black_list.is_banned(&banned_on_the_command_line),
+            "the bans given on the command line still apply"
+        );
+    }
+
+    /// Baryon: an actor that keeps its black list in memory only drops a ban
+    /// made 49 hours ago at the next ban; one that persists it keeps the
+    /// entry until it saves, as upstream does.
+    #[tokio::test]
+    async fn an_actor_that_does_not_persist_peer_data_drops_ended_bans_at_the_next_ban() {
+        for persist_peer_data in [true, false] {
+            let subdirectory = unit_test_path();
+            std::fs::create_dir_all(&subdirectory).unwrap();
+            let mut actor =
+                test_actor_with_config(peer_data_config(&subdirectory, persist_peer_data)).await;
+            let ended: IpAddr = "203.0.113.8".parse().unwrap();
+            let newly_banned: IpAddr = "198.51.100.9".parse().unwrap();
+            actor
+                .black_list
+                .list
+                .insert(ended, SystemTime::now() - Duration::from_secs(49 * 60 * 60));
+
+            actor
+                .handle_command(NetworkActorCommand::Ban(itertools::Either::Right(
+                    newly_banned,
+                )))
+                .await
+                .unwrap();
+
+            assert!(actor.black_list.is_banned(&newly_banned));
+            assert_eq!(
+                persist_peer_data,
+                actor.black_list.list.contains_key(&ended),
+                "persist_peer_data: {persist_peer_data}"
+            );
+        }
+    }
+
     #[test]
     fn kademlia_protocol_names_the_network() {
         let main = NetworkActor::kademlia_protocol(Network::Main);
         assert_eq!("/neptune/main/kad/1.0.0", main.as_ref());
         assert_ne!(main, NetworkActor::kademlia_protocol(Network::Testnet(42)));
+    }
+
+    /// Baryon: upstream's networks keep upstream's protocol names, byte for
+    /// byte.
+    #[test]
+    fn upstream_protocol_names_are_unchanged() {
+        let expected = [
+            (Network::Main, "/neptune/main/kad/1.0.0", "/neptune/-main"),
+            (
+                Network::TestnetMock,
+                "/neptune/testnet-mock/kad/1.0.0",
+                "/neptune/-testnet-mock",
+            ),
+            (
+                Network::RegTest,
+                "/neptune/regtest/kad/1.0.0",
+                "/neptune/-regtest",
+            ),
+            (
+                Network::Testnet(0),
+                "/neptune/testnet-0/kad/1.0.0",
+                "/neptune/-testnet-0",
+            ),
+            (
+                Network::Testnet(42),
+                "/neptune/testnet-42/kad/1.0.0",
+                "/neptune/-testnet-42",
+            ),
+        ];
+        for (network, kademlia, identify) in expected {
+            assert_eq!(kademlia, NetworkActor::kademlia_protocol(network).as_ref());
+            assert_eq!(identify, NetworkActor::protocol_version(network));
+        }
+    }
+
+    /// Baryon: on the Baryon networks both protocol names carry the chain
+    /// tag (docs/design/test-network.md).
+    #[test]
+    fn baryon_protocol_names_carry_the_chain_tag() {
+        assert_eq!(
+            "/neptune/baryon-testnet-mock/0123456789abcdef/kad/1.0.0",
+            NetworkActor::kademlia_protocol_with_tag(
+                Network::BaryonTestnetMock,
+                Some("0123456789abcdef")
+            )
+            .as_ref()
+        );
+        assert_eq!(
+            "/neptune/-baryon-testnet-mock-0123456789abcdef",
+            NetworkActor::protocol_version_with_tag(
+                Network::BaryonTestnetMock,
+                Some("0123456789abcdef")
+            )
+        );
+
+        for network in [Network::Baryon, Network::BaryonTestnetMock] {
+            let tag = chain_tag(network).unwrap();
+            assert_eq!(
+                format!("/neptune/{network}/{tag}/kad/1.0.0"),
+                NetworkActor::kademlia_protocol(network).as_ref()
+            );
+            assert_eq!(
+                format!("/neptune/-{network}-{tag}"),
+                NetworkActor::protocol_version(network)
+            );
+        }
+        assert_ne!(
+            NetworkActor::protocol_version(Network::Baryon),
+            NetworkActor::protocol_version(Network::BaryonTestnetMock)
+        );
+    }
+
+    /// Baryon: under `--restrict-peers-to-list` a Baryon node dials nothing
+    /// from its address book or bootstrap list when it is isolated. Upstream's
+    /// rule stays on upstream's networks: the address book is dialed whenever
+    /// no `--peer` entry is given.
+    #[test]
+    fn isolated_node_dials_the_address_book_as_its_network_allows() {
+        for network in [Network::Baryon, Network::BaryonTestnetMock] {
+            assert!(!NetworkActor::may_dial_address_book_when_isolated(
+                network, true, false
+            ));
+            assert!(!NetworkActor::may_dial_address_book_when_isolated(
+                network, true, true
+            ));
+            assert!(NetworkActor::may_dial_address_book_when_isolated(
+                network, false, false
+            ));
+            assert!(!NetworkActor::may_dial_address_book_when_isolated(
+                network, false, true
+            ));
+        }
+        for network in [
+            Network::Main,
+            Network::TestnetMock,
+            Network::RegTest,
+            Network::Testnet(0),
+        ] {
+            assert!(NetworkActor::may_dial_address_book_when_isolated(
+                network, true, false
+            ));
+            assert!(!NetworkActor::may_dial_address_book_when_isolated(
+                network, true, true
+            ));
+            assert!(NetworkActor::may_dial_address_book_when_isolated(
+                network, false, false
+            ));
+            assert!(!NetworkActor::may_dial_address_book_when_isolated(
+                network, false, true
+            ));
+        }
+    }
+
+    /// Baryon: a pinned bootstrap entry never evicts a peer at capacity,
+    /// since its connection may yet be refused; a `--peer` entry still does,
+    /// and on upstream's networks, which have no pinned entries, every
+    /// sticky peer does.
+    #[test]
+    fn pinned_bootstrap_entries_evict_no_peer() {
+        let seed = Keypair::generate_ed25519().public().to_peer_id();
+        let pinned: Multiaddr = format!("/ip4/203.0.113.10/tcp/9801/p2p/{seed}")
+            .parse()
+            .unwrap();
+        let peer_entry: Multiaddr = "/ip4/203.0.113.11/tcp/9801".parse().unwrap();
+        let pinned_entries = [pinned.clone()];
+        assert!(!NetworkActor::sticky_peer_evicts(
+            &pinned,
+            true,
+            &pinned_entries
+        ));
+        assert!(NetworkActor::sticky_peer_evicts(
+            &peer_entry,
+            true,
+            &pinned_entries
+        ));
+        assert!(!NetworkActor::sticky_peer_evicts(
+            &peer_entry,
+            false,
+            &pinned_entries
+        ));
+        assert!(NetworkActor::sticky_peer_evicts(&pinned, true, &[]));
+    }
+
+    /// Baryon: a pinned bootstrap entry whose connections keep ending
+    /// without a peer loop is dialed again at once after one such
+    /// connection, and after more in a row with the back-off of a failing
+    /// dial.
+    #[test]
+    fn pinned_entry_backs_off_when_its_connections_end_without_a_peer_loop() {
+        let now = SystemTime::now();
+        let (state, dial_now) = NetworkActor::pinned_entry_after_disconnect(0, now);
+        assert!(dial_now);
+        assert!(matches!(
+            state,
+            StickyPeer::Dialing { since, num_attempts: 0 } if since == now
+        ));
+        for failures in 1..10u32 {
+            let (state, dial_now) = NetworkActor::pinned_entry_after_disconnect(failures, now);
+            assert!(!dial_now, "{failures}");
+            assert!(
+                matches!(
+                    state,
+                    StickyPeer::Dialing { since, num_attempts }
+                        if since == now && num_attempts == failures - 1
+                ),
+                "{failures}"
+            );
+        }
+    }
+
+    /// Baryon: the address book's addresses, which end in a peer id on the
+    /// Baryon networks, are recognised as a sticky peer's address with or
+    /// without that peer id on either side.
+    #[test]
+    fn sticky_addresses_match_with_or_without_a_peer_id() {
+        let peer_id = Keypair::generate_ed25519().public().to_peer_id();
+        let bare: Multiaddr = "/ip4/203.0.113.10/tcp/9801".parse().unwrap();
+        let pinned = bare.clone().with_p2p(peer_id).unwrap();
+        let other: Multiaddr = "/ip4/203.0.113.11/tcp/9801".parse().unwrap();
+        for (sticky, offered) in [
+            (&bare, &pinned),
+            (&pinned, &bare),
+            (&pinned, &pinned),
+            (&bare, &bare),
+        ] {
+            assert!(
+                NetworkActor::is_sticky_address([sticky].into_iter(), offered),
+                "{sticky} {offered}"
+            );
+        }
+        assert!(!NetworkActor::is_sticky_address(
+            [&bare, &pinned].into_iter(),
+            &other
+        ));
+        assert_eq!(bare, NetworkActor::without_peer_id(&pinned));
+        assert_eq!(bare, NetworkActor::without_peer_id(&bare));
+    }
+
+    /// Baryon: the pinned bootstrap entries join the sticky peers unless
+    /// `--restrict-peers-to-list` or `--no-bootstrap` is given; an entry
+    /// naming the node itself is left out.
+    #[test]
+    fn pinned_bootstrap_entries_join_the_sticky_peers_unless_restricted() {
+        let own = Keypair::generate_ed25519().public().to_peer_id();
+        let seed = Keypair::generate_ed25519().public().to_peer_id();
+        let entry = |peer_id: PeerId| -> Multiaddr {
+            format!("/ip4/203.0.113.10/tcp/9801/p2p/{peer_id}")
+                .parse()
+                .unwrap()
+        };
+        let entries = vec![entry(seed), entry(own)];
+
+        let kept =
+            NetworkActor::pinned_bootstrap_entries_to_dial(entries.clone(), false, false, own);
+        assert_eq!([entry(seed)].as_slice(), kept.as_slice());
+        for (restrict_peers_to_list, no_bootstrap) in [(true, false), (false, true), (true, true)] {
+            assert!(
+                NetworkActor::pinned_bootstrap_entries_to_dial(
+                    entries.clone(),
+                    restrict_peers_to_list,
+                    no_bootstrap,
+                    own
+                )
+                .is_empty(),
+                "restrict {restrict_peers_to_list}, no bootstrap {no_bootstrap}"
+            );
+        }
+    }
+
+    /// Baryon: an actor on the Baryon test network has its pinned bootstrap
+    /// entries among its sticky peers and in its address book's offer; under
+    /// `--restrict-peers-to-list` none among its sticky peers, and with
+    /// `--no-bootstrap` none in either. The entry here stands in for the
+    /// compiled ones, which may be empty; the configuration holds the
+    /// compiled ones unless a test gives others.
+    #[tokio::test]
+    async fn baryon_actor_holds_its_bootstrap_entries_as_sticky_peers() {
+        let network = Network::BaryonTestnetMock;
+        assert_eq!(
+            baryon_bootstrap_addresses(network),
+            NetworkConfig::default()
+                .with_network(network)
+                .bootstrap_entries()
+        );
+
+        let seed = Keypair::generate_ed25519().public().to_peer_id();
+        let entry: Multiaddr = format!("/ip4/203.0.113.10/tcp/9801/p2p/{seed}")
+            .parse()
+            .unwrap();
+        for (restrict_peers_to_list, no_bootstrap) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let cli = cli_args::Args {
+                network,
+                restrict_peers_to_list,
+                no_bootstrap,
+                ..Default::default()
+            };
+            let global_state_lock =
+                mock_genesis_global_state(0, WalletEntropy::new_random(), cli).await;
+            let (peer_task_to_main_tx, _peer_task_to_main_rx) = mpsc::channel(16);
+            let (main_to_peer_broadcast_tx, _) = broadcast::channel(16);
+            let (channels, _command_tx, _event_rx) =
+                NetworkActorChannels::setup(peer_task_to_main_tx, main_to_peer_broadcast_tx);
+            let config = NetworkConfig::default()
+                .with_network(network)
+                .with_subdirectory(unit_test_path())
+                .with_bootstrap_entries(vec![entry.clone()]);
+            let actor = NetworkActor::new(
+                Keypair::generate_ed25519(),
+                channels,
+                global_state_lock,
+                config,
+            )
+            .expect("test actor must build");
+
+            let case = format!("restrict {restrict_peers_to_list}, no bootstrap {no_bootstrap}");
+            let pinned = !restrict_peers_to_list && !no_bootstrap;
+            let expected = if pinned { vec![entry.clone()] } else { vec![] };
+            assert_eq!(expected, actor.pinned_bootstrap_entries, "{case}");
+            assert_eq!(pinned, actor.sticky_peers.contains_key(&entry), "{case}");
+
+            let offered = if no_bootstrap {
+                vec![]
+            } else {
+                vec![entry.clone()]
+            };
+            assert_eq!(offered, actor.address_book.bootstrap_entries, "{case}");
+        }
+    }
+
+    /// A slot holder for the eviction tests, with a new peer id, connected
+    /// at `ip` `age` seconds before a fixed moment.
+    fn slot_holder(ip: Option<&str>, age: u64, evictable: bool) -> SlotHolder {
+        SlotHolder {
+            peer_id: Keypair::generate_ed25519().public().to_peer_id(),
+            ip: ip.map(|ip_text| ip_text.parse().unwrap()),
+            connected_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 - age),
+            evictable,
+        }
+    }
+
+    /// Baryon: `--evict-for-newcomers` disconnects the longest-connected
+    /// evictable peer of the prefix that holds the most slots, for a
+    /// newcomer of a prefix that would then still hold fewer.
+    #[test]
+    fn a_full_node_evicts_the_oldest_peer_of_the_most_crowded_prefix() {
+        let crowded = [
+            slot_holder(Some("203.0.113.1"), 10, true),
+            slot_holder(Some("203.0.113.2"), 500, true),
+            slot_holder(Some("203.0.113.3"), 40, true),
+            slot_holder(Some("203.0.113.4"), 20, true),
+        ];
+        let others = [
+            slot_holder(Some("198.51.100.1"), 9_000, true),
+            slot_holder(Some("198.51.100.2"), 8_000, true),
+            slot_holder(Some("192.0.2.1"), 7_000, true),
+        ];
+        let holders = [crowded.as_slice(), others.as_slice()].concat();
+        let oldest_of_crowded = crowded[1].peer_id;
+
+        // A newcomer of a new prefix, and of the prefix with one slot: four
+        // slots in the crowded prefix leave room for either.
+        for newcomer in ["100.64.0.1", "192.0.2.200"] {
+            assert_eq!(
+                Some(oldest_of_crowded),
+                NetworkActor::peer_to_evict_for_newcomer(newcomer.parse().unwrap(), &holders),
+                "{newcomer}"
+            );
+        }
+
+        // A newcomer of the prefix with two slots: three against three.
+        assert_eq!(
+            None,
+            NetworkActor::peer_to_evict_for_newcomer("198.51.100.200".parse().unwrap(), &holders)
+        );
+
+        // A newcomer of the crowded prefix takes no slot of its own prefix.
+        assert_eq!(
+            None,
+            NetworkActor::peer_to_evict_for_newcomer("203.0.113.200".parse().unwrap(), &holders)
+        );
+    }
+
+    /// Baryon: a prefix with three slots gives one up to a newcomer of an
+    /// empty prefix, after which neither of the two would evict the other.
+    #[test]
+    fn prefixes_never_trade_a_slot_back_and_forth() {
+        let holders = [
+            slot_holder(Some("203.0.113.1"), 30, true),
+            slot_holder(Some("203.0.113.2"), 20, true),
+            slot_holder(Some("203.0.113.3"), 10, true),
+        ];
+        let evicted =
+            NetworkActor::peer_to_evict_for_newcomer("198.51.100.1".parse().unwrap(), &holders);
+        assert_eq!(Some(holders[0].peer_id), evicted);
+
+        let after = [
+            holders[1],
+            holders[2],
+            slot_holder(Some("198.51.100.1"), 0, true),
+        ];
+        for newcomer in ["203.0.113.200", "198.51.100.200", "192.0.2.1"] {
+            assert_eq!(
+                None,
+                NetworkActor::peer_to_evict_for_newcomer(newcomer.parse().unwrap(), &after),
+                "{newcomer}"
+            );
+        }
+    }
+
+    /// Baryon: a sticky or outbound peer (not evictable) is never evicted,
+    /// though it counts toward its prefix; the most crowded prefix with an
+    /// evictable peer gives one up instead, and without one nobody is
+    /// evicted. A relayed peer neither counts nor is evicted.
+    #[test]
+    fn only_evictable_peers_with_a_direct_address_are_evicted() {
+        let kept = [
+            slot_holder(Some("203.0.113.1"), 900, false),
+            slot_holder(Some("203.0.113.2"), 800, false),
+            slot_holder(Some("203.0.113.3"), 700, false),
+            slot_holder(Some("203.0.113.4"), 600, false),
+            slot_holder(Some("203.0.113.5"), 500, false),
+        ];
+        let relayed = [
+            slot_holder(None, 5_000, true),
+            slot_holder(None, 4_000, true),
+            slot_holder(None, 3_000, true),
+        ];
+        let next = [
+            slot_holder(Some("198.51.100.1"), 30, true),
+            slot_holder(Some("198.51.100.2"), 300, true),
+            slot_holder(Some("198.51.100.3"), 3, true),
+        ];
+        let newcomer = "192.0.2.1".parse().unwrap();
+
+        let holders = [kept.as_slice(), relayed.as_slice(), next.as_slice()].concat();
+        assert_eq!(
+            Some(next[1].peer_id),
+            NetworkActor::peer_to_evict_for_newcomer(newcomer, &holders)
+        );
+
+        let unevictable = [kept.as_slice(), relayed.as_slice()].concat();
+        assert_eq!(
+            None,
+            NetworkActor::peer_to_evict_for_newcomer(newcomer, &unevictable)
+        );
+        assert_eq!(
+            None,
+            NetworkActor::peer_to_evict_for_newcomer(newcomer, &[])
+        );
+    }
+
+    /// Baryon: IPv6 peers are grouped by /64, as the per-prefix connection
+    /// limits group them.
+    #[test]
+    fn ipv6_peers_are_grouped_by_their_64_bit_prefix() {
+        let holders = [
+            slot_holder(Some("2001:db8:1:1::1"), 40, true),
+            slot_holder(Some("2001:db8:1:1::2"), 30, true),
+            slot_holder(Some("2001:db8:1:1:ffff::3"), 20, true),
+            slot_holder(Some("2001:db8:1:2::1"), 900, true),
+        ];
+        assert_eq!(
+            Some(holders[0].peer_id),
+            NetworkActor::peer_to_evict_for_newcomer("2001:db8:1:3::1".parse().unwrap(), &holders)
+        );
+        assert_eq!(
+            None,
+            NetworkActor::peer_to_evict_for_newcomer(
+                "2001:db8:1:1:abcd::9".parse().unwrap(),
+                &holders
+            )
+        );
+    }
+
+    /// Baryon: `--evict-for-newcomers` disconnects at most one peer every
+    /// `NEWCOMER_EVICTION_INTERVAL`.
+    #[test]
+    fn newcomer_evictions_keep_their_interval() {
+        let then = std::time::Instant::now();
+        assert!(NetworkActor::newcomer_eviction_is_due(None, then));
+        assert!(!NetworkActor::newcomer_eviction_is_due(Some(then), then));
+        assert!(!NetworkActor::newcomer_eviction_is_due(
+            Some(then),
+            then + NetworkActor::NEWCOMER_EVICTION_INTERVAL / 2
+        ));
+        assert!(NetworkActor::newcomer_eviction_is_due(
+            Some(then),
+            then + NetworkActor::NEWCOMER_EVICTION_INTERVAL
+        ));
+        // A clock read before the last eviction is not past the interval.
+        assert!(!NetworkActor::newcomer_eviction_is_due(
+            Some(then + NetworkActor::NEWCOMER_EVICTION_INTERVAL),
+            then
+        ));
+    }
+
+    /// Baryon: `--evict-for-newcomers` disconnects a peer for newcomers of
+    /// one address prefix at most once every
+    /// `NEWCOMER_PREFIX_EVICTION_INTERVAL`, while newcomers of other
+    /// prefixes keep only the shorter interval; so one spare address cannot
+    /// spend every eviction.
+    #[test]
+    fn newcomers_of_one_prefix_make_room_once_per_prefix_interval() {
+        let then = std::time::Instant::now();
+        let sniper = Prefix::of("198.51.100.7".parse().unwrap());
+        let same_prefix = Prefix::of("198.51.100.200".parse().unwrap());
+        let other = Prefix::of("192.0.2.1".parse().unwrap());
+        let evictions = HashMap::from([(sniper, then)]);
+        let interval = NetworkActor::NEWCOMER_PREFIX_EVICTION_INTERVAL;
+        assert!(interval > NetworkActor::NEWCOMER_EVICTION_INTERVAL);
+
+        let a_little_later = then + NetworkActor::NEWCOMER_EVICTION_INTERVAL;
+        assert!(NetworkActor::newcomer_eviction_is_due(
+            Some(then),
+            a_little_later
+        ));
+        for prefix in [sniper, same_prefix] {
+            assert!(!NetworkActor::prefix_eviction_is_due(
+                &evictions,
+                prefix,
+                a_little_later
+            ));
+            assert!(!NetworkActor::prefix_eviction_is_due(
+                &evictions,
+                prefix,
+                then + interval / 2
+            ));
+            assert!(NetworkActor::prefix_eviction_is_due(
+                &evictions,
+                prefix,
+                then + interval
+            ));
+        }
+        assert!(NetworkActor::prefix_eviction_is_due(
+            &evictions,
+            other,
+            a_little_later
+        ));
+        assert!(NetworkActor::prefix_eviction_is_due(
+            &HashMap::new(),
+            sniper,
+            then
+        ));
+    }
+
+    /// Baryon: an actor with `--evict-for-newcomers` that runs its maximum
+    /// of peer loops disconnects, for a newcomer of another prefix, the
+    /// longest-connected inbound peer of the crowded prefix, and not a
+    /// `--peer` entry there, whether it is recognised by its address or by
+    /// the peer id an entry names, nor an outbound peer; it does so once
+    /// within the interval, and an actor without the flag never.
+    #[tokio::test]
+    async fn a_full_baryon_actor_makes_room_for_a_newcomer_only_with_the_flag() {
+        use neptune_p2p::peer::peer_info::PeerConnectionInfo;
+        use neptune_p2p::peer::peer_info::PeerInfo;
+
+        use crate::tests::shared::globalstate::get_dummy_handshake_data_for_genesis;
+
+        for evict_for_newcomers in [true, false] {
+            let network = Network::BaryonTestnetMock;
+            let listed: Multiaddr = "/ip4/203.0.113.9/tcp/9801".parse().unwrap();
+            let named_peer = Keypair::generate_ed25519().public().to_peer_id();
+            let named: Multiaddr = format!("/ip4/203.0.113.10/tcp/9801/p2p/{named_peer}")
+                .parse()
+                .unwrap();
+            let cli = cli_args::Args {
+                network,
+                evict_for_newcomers,
+                peers: vec![listed.clone(), named.clone()],
+                max_num_peers: 5,
+                ..Default::default()
+            };
+            let global_state_lock =
+                mock_genesis_global_state(0, WalletEntropy::new_random(), cli).await;
+            let (peer_task_to_main_tx, _peer_task_to_main_rx) = mpsc::channel(16);
+            let (main_to_peer_broadcast_tx, _) = broadcast::channel(16);
+            let (channels, _command_tx, _event_rx) =
+                NetworkActorChannels::setup(peer_task_to_main_tx, main_to_peer_broadcast_tx);
+            let config = NetworkConfig::default()
+                .with_network(network)
+                .with_subdirectory(unit_test_path())
+                .with_max_num_peers(5)
+                .with_cli_peers(vec![listed.clone(), named.clone()]);
+            let mut actor = NetworkActor::new(
+                Keypair::generate_ed25519(),
+                channels,
+                global_state_lock.clone(),
+                config,
+            )
+            .expect("test actor must build");
+
+            // Five peer loops in 203.0.113.0/24, from the oldest: an inbound
+            // peer at the address of a `--peer` entry; the inbound peer that
+            // the other `--peer` entry names by its peer id, connected from
+            // another port; an outbound peer; then two inbound peers.
+            let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+            let slots = [
+                (None, listed.clone(), true, 0),
+                (
+                    Some(named_peer),
+                    "/ip4/203.0.113.10/tcp/40001".parse().unwrap(),
+                    true,
+                    1,
+                ),
+                (None, "/ip4/203.0.113.2/tcp/9801".parse().unwrap(), false, 2),
+                (None, "/ip4/203.0.113.3/tcp/40000".parse().unwrap(), true, 3),
+                (None, "/ip4/203.0.113.4/tcp/40000".parse().unwrap(), true, 4),
+            ];
+            let mut peer_ids = vec![];
+            for (known_peer_id, address, inbound, seconds) in slots {
+                let peer_id = known_peer_id
+                    .unwrap_or_else(|| Keypair::generate_ed25519().public().to_peer_id());
+                let connected_at = start + Duration::from_secs(seconds);
+                actor.active_connections.insert(
+                    peer_id,
+                    (
+                        connected_at,
+                        HashMap::from([(
+                            libp2p::swarm::ConnectionId::new_unchecked(seconds as usize),
+                            address.clone(),
+                        )]),
+                    ),
+                );
+                actor.upgraded_peers.lock().unwrap().insert(peer_id);
+                let peer_info = PeerInfo::new(
+                    PeerConnectionInfo::new(None, address, inbound),
+                    &get_dummy_handshake_data_for_genesis(network),
+                    connected_at,
+                    1000,
+                );
+                global_state_lock
+                    .peers()
+                    .with_connected_mut(|connected| connected.insert(peer_id, peer_info));
+                peer_ids.push(peer_id);
+            }
+
+            let newcomer = HashMap::from([(
+                libp2p::swarm::ConnectionId::new_unchecked(99),
+                "/ip4/198.51.100.7/tcp/40000".parse().unwrap(),
+            )]);
+            let made_room = actor.make_room_for_newcomer(&newcomer);
+            if !evict_for_newcomers {
+                assert_eq!(None, made_room);
+                assert_eq!(5, actor.upgraded_peers.lock().unwrap().len());
+                continue;
+            }
+
+            assert_eq!(Some(peer_ids[3]), made_room);
+            assert!(!actor.upgraded_peers.lock().unwrap().contains(&peer_ids[3]));
+            assert!(!actor.active_connections.contains_key(&peer_ids[3]));
+            assert_eq!(4, actor.upgraded_peers.lock().unwrap().len());
+            for kept in [peer_ids[0], peer_ids[1], peer_ids[2], peer_ids[4]] {
+                assert!(actor.upgraded_peers.lock().unwrap().contains(&kept));
+            }
+
+            // Within the interval, nobody else.
+            assert_eq!(None, actor.make_room_for_newcomer(&newcomer));
+            assert_eq!(4, actor.upgraded_peers.lock().unwrap().len());
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_records_from_peers_are_not_stored() {
+        use libp2p::kad;
+        use libp2p::kad::store::RecordStore;
+
+        let mut actor = test_actor().await;
+        let actor_address = free_localhost_tcp_address();
+        actor.swarm.listen_on(actor_address.clone()).unwrap();
+        let actor_id = *actor.swarm.local_peer_id();
+
+        // Start a client that speaks Kademlia only, and let it announce
+        // itself to the actor as the provider of a key.
+        let mut client = libp2p::SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                libp2p::tcp::Config::default(),
+                (libp2p::tls::Config::new, libp2p::noise::Config::new),
+                libp2p::yamux::Config::default,
+            )
+            .unwrap()
+            .with_behaviour(|key| {
+                let client_id = key.public().to_peer_id();
+                let config = kad::Config::new(NetworkActor::kademlia_protocol(TEST_ACTOR_NETWORK));
+                let store = kad::store::MemoryStore::new(client_id);
+                kad::Behaviour::with_config(client_id, store, config)
+            })
+            .unwrap()
+            .build();
+        client.behaviour_mut().add_address(&actor_id, actor_address);
+        let key = kad::RecordKey::new(b"provided by the client");
+        client.behaviour_mut().start_providing(key.clone()).unwrap();
+
+        // Drive both swarms until the actor has received the announcement.
+        let announcement_received = async {
+            loop {
+                tokio::select! {
+                    _ = client.select_next_some() => {}
+                    event = actor.swarm.select_next_some() => {
+                        if let SwarmEvent::Behaviour(NetworkStackEvent::Kademlia(event)) = event {
+                            if let kad::Event::InboundRequest {
+                                request: kad::InboundRequest::AddProvider { .. },
+                            } = *event
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), announcement_received)
+            .await
+            .expect("actor must receive the announcement");
+
+        let kademlia = &mut actor.swarm.behaviour_mut().kademlia;
+        assert!(kademlia.store_mut().providers(&key).is_empty());
     }
 
     #[tokio::test]

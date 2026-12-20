@@ -1,3 +1,7 @@
+// Modified by the Baryon project, 2026: in a rehearsal build (the cargo
+// feature `rehearsal-genesis`) the Baryon test network's data lives in a
+// folder named with the suffix `-rehearsal`.
+
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -47,17 +51,35 @@ impl DataDirectory {
     /// - Linux:   /home/alice/.local/share/neptune/main
     /// - Windows: C:\Users\Alice\AppData\Roaming\neptune\neptune\data\main
     /// - macOS:   /Users/Alice/Library/Application Support/org.neptune.neptune/main
+    ///
+    /// Baryon: in a rehearsal build the Baryon test network's folder has the
+    /// suffix `-rehearsal` ([`Network::has_rehearsal_genesis`]).
     pub fn get(root_dir: Option<PathBuf>, network: Network) -> Result<Self> {
         let project_dirs = root_dir
             .map(ProjectDirs::from_path)
             .unwrap_or_else(|| ProjectDirs::from("org", "neptune", "neptune"))
             .context("Could not determine data directory")?;
 
-        let network_dir = network.to_string();
+        let network_dir = Self::network_directory_name(network);
         let network_path = Path::new(&network_dir);
         let data_dir = project_dirs.data_dir().to_path_buf().join(network_path);
 
         Ok(DataDirectory { data_dir })
+    }
+
+    /// Baryon: the name of the folder that holds a network's data: the
+    /// network's name, with the suffix `-rehearsal` for a network that this
+    /// build gives a rehearsal genesis
+    /// ([`Network::has_rehearsal_genesis`]), so that a rehearsal chain and
+    /// its wallet never share a folder with the public test network's. Only
+    /// the folder's name changes: the network keeps its name everywhere else.
+    fn network_directory_name(network: Network) -> String {
+        let name = network.to_string();
+        if network.has_rehearsal_genesis() {
+            format!("{name}-rehearsal")
+        } else {
+            name
+        }
     }
 
     /// Create directory if it does not exist
@@ -276,5 +298,41 @@ impl DataDirectory {
 impl std::fmt::Display for DataDirectory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.data_dir.display())
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::network::REHEARSAL_GENESIS;
+
+    /// Baryon: a network's data folder has the network's name, except the
+    /// test network's in a rehearsal build, which has a suffix.
+    #[test]
+    fn data_folders_are_named_after_their_network() {
+        for network in Network::all_networks() {
+            let expected = if REHEARSAL_GENESIS && network == Network::BaryonTestnetMock {
+                "baryon-testnet-mock-rehearsal".to_string()
+            } else {
+                network.to_string()
+            };
+            assert_eq!(expected, DataDirectory::network_directory_name(network));
+
+            let data_directory =
+                DataDirectory::get(Some(PathBuf::from("/data-directory-test")), network).unwrap();
+            assert_eq!(
+                Some(expected.as_str()),
+                data_directory
+                    .root_dir_path()
+                    .file_name()
+                    .and_then(|name| name.to_str()),
+                "network {network}"
+            );
+        }
+        assert_eq!(
+            "baryon-testnet-mock",
+            Network::BaryonTestnetMock.to_string()
+        );
     }
 }

@@ -1,3 +1,7 @@
+// Modified by the Baryon project, 2026: a test that the selector takes the
+// inputs of the AOCL's batch 0 when it has no lustration threshold, as on the
+// Baryon networks, which have no lustration (docs/design/emission.md, 5.3).
+
 //! provides a builder and related types for selecting which inputs to use in a
 //! transaction in order to cover the target spend amount.
 //!
@@ -430,8 +434,12 @@ fn sort<O: Ord>(order: SortOrder, a: &O, b: &O) -> std::cmp::Ordering {
 mod tests {
     use std::collections::HashSet;
 
+    use neptune_consensus::transaction::utxo::Utxo;
+    use neptune_mutator_set::shared::BATCH_SIZE;
     use neptune_mutator_set::shared::WINDOW_SIZE;
+    use neptune_primitives::block_height::BlockHeight;
     use strum::IntoEnumIterator;
+    use tasm_lib::prelude::Digest;
 
     use super::*;
     use crate::state::wallet::wallet_status::SyncedUtxo;
@@ -546,9 +554,78 @@ mod tests {
         );
     }
 
+    /// Baryon (docs/design/emission.md, 5.3): the Baryon networks have no
+    /// lustration status, so the selector gets no lustration threshold. It
+    /// then takes inputs of the AOCL's batch 0, which every threshold binds,
+    /// although the policy does not accept lustrations.
+    #[test]
+    fn without_a_lustration_threshold_batch_zero_inputs_are_taken() {
+        let batch_zero = (0..u64::from(BATCH_SIZE))
+            .map(|aocl_leaf_index| funded_input(aocl_leaf_index, NativeCurrencyAmount::coins(1)))
+            .collect_vec();
+        assert!(batch_zero
+            .iter()
+            .all(|input| input.index_set().aocl_range().unwrap().0 == 0));
+        let policy = InputSelectionPolicy::default()
+            .prioritize(InputSelectionPriority::ByProvidedOrder)
+            .set_lustration_acceptance(false);
+        let spend_amount = NativeCurrencyAmount::coins(3);
+
+        // Under the lowest threshold, every one of them must lustrate.
+        let under_a_threshold = InputSelector::new(Some(0))
+            .input_candidates(batch_zero.clone())
+            .policy(policy)
+            .spend_amount(spend_amount);
+        assert!(matches!(
+            under_a_threshold.build(),
+            Err(error::CreateTxError::RequiresLustration)
+        ));
+        assert!(InputSelector::new(Some(0))
+            .input_candidates(batch_zero.clone())
+            .policy(policy)
+            .take(batch_zero.len())
+            .is_empty());
+
+        // Without a threshold, none of them is refused.
+        let selected = InputSelector::new(None)
+            .input_candidates(batch_zero.clone())
+            .policy(policy)
+            .spend_amount(spend_amount)
+            .build()
+            .unwrap();
+        assert_eq!(
+            vec![0, 1, 2],
+            selected
+                .iter()
+                .map(InputCandidate::aocl_leaf_index)
+                .collect_vec()
+        );
+        assert_eq!(
+            batch_zero.len(),
+            InputSelector::new(None)
+                .input_candidates(batch_zero.clone())
+                .policy(policy)
+                .take(batch_zero.len())
+                .len()
+        );
+    }
+
     fn dummy_input(aocl_leaf_index: u64) -> InputCandidate {
         InputCandidate {
             synced_utxo: SyncedUtxo::empty_dummy(aocl_leaf_index),
+            number_of_confirmations: 14,
+        }
+    }
+
+    fn funded_input(aocl_leaf_index: u64, amount: NativeCurrencyAmount) -> InputCandidate {
+        InputCandidate {
+            synced_utxo: SyncedUtxo::new_unspent(
+                Utxo::new_native_currency(Digest::default(), amount),
+                aocl_leaf_index,
+                Digest::default(),
+                Digest::default(),
+                BlockHeight::genesis(),
+            ),
             number_of_confirmations: 14,
         }
     }

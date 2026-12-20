@@ -2,7 +2,14 @@
 // whose proof of work is RandomX; the block subsidy takes the network
 // (docs/design/emission.md, 1.4); the PoW puzzle, the mutator set after a
 // block and the block test helpers take the network (docs/design/emission.md,
-// 2.3).
+// 2.3); block summaries take the network, a call reports the emission status,
+// and the supply calls follow the Baryon definitions and fail where a figure is
+// unknown or the node is not archival (docs/design/emission.md, 5.4); the fee
+// of `send` is optional (public test network, default fee); a test that `send`
+// pays from the earliest coinbase without lustration on the Baryon networks
+// (docs/design/emission.md, 5.3); on the Baryon networks, which have no legacy
+// listener, the address reported for peers is the libp2p TCP one
+// (docs/design/test-network.md).
 
 //! implements an RPC server and client based on [tarpc]
 //!
@@ -69,6 +76,8 @@ use libp2p::Multiaddr;
 use neptune_consensus::block::block_header::BlockHeader;
 use neptune_consensus::block::block_header::BlockPow;
 use neptune_consensus::block::block_kernel::BlockKernel;
+use neptune_consensus::block::emission;
+use neptune_consensus::block::emission::EmissionStatus;
 use neptune_consensus::block::proof_of_work_puzzle::ProofOfWorkPuzzle;
 use neptune_consensus::block::Block;
 use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
@@ -148,6 +157,14 @@ use crate::DataDirectory;
 
 /// result returned by RPC methods
 pub type RpcResult<T> = Result<T, error::RpcError>;
+
+/// Baryon: why a supply call fails on a node that is not archival.
+const SUPPLY_NEEDS_AN_ARCHIVAL_NODE: &str = "supply figures need an archival node";
+
+/// Baryon: why a supply call fails where a figure is unknown: the node keeps
+/// no emission totals for a block it needs, or the tip's pool does not
+/// decode. Never reported as zero.
+const SUPPLY_FIGURE_UNKNOWN: &str = "this supply figure is unknown on this node";
 
 /// Tarpc generates enums `RPCRequest` and `RPCResponse` for each method
 /// declared in this trait. These enums are public and not marked
@@ -1581,15 +1598,36 @@ pub trait RPC {
     /// Upper bound on the total amount of coins spendable now, in particular,
     /// without counting time-locked coins, but with accounting for the premine,
     /// the redemptions, and known burns.
+    ///
+    /// Baryon: on the Baryon networks an estimate, not a bound: what
+    /// coinbases claimed minus what blocks burned, minus the locked estimate
+    /// of the last 161,004 blocks, never below zero (docs/design/emission.md,
+    /// 5.4). Fails where a figure is unknown, and on a node that is not
+    /// archival.
     async fn circulating_supply(token: auth::Token) -> RpcResult<NativeCurrencyAmount>;
 
     /// Asymptotical limit on the total amount of coins, counting all coins
     /// already mined or to be mined in the future, disregarding all time-locks,
     /// counting the premine and redemptions, and accounting for known burns.
+    ///
+    /// Baryon: on the Baryon networks the emission cap, everything the halving
+    /// schedule issues. Fails on a node that is not archival.
     async fn max_supply(token: auth::Token) -> RpcResult<NativeCurrencyAmount>;
 
     /// Total amount of coins burned.
+    ///
+    /// Baryon: on the Baryon networks the burns that consensus counted out of
+    /// the fees of every block up to the tip; payments to the burn lock script
+    /// are not counted. Fails where the node keeps no totals for the tip, and
+    /// on a node that is not archival.
     async fn burned_supply(token: auth::Token) -> RpcResult<NativeCurrencyAmount>;
+
+    /// Baryon: the emission figures after the tip, from its header alone: the
+    /// pool, what the schedule issued, coins claimed minus coins burned, the
+    /// cap, and the next block's subsidy, release and coinbase bound
+    /// (docs/design/emission.md, 5.4). `None` off the Baryon networks and where
+    /// the tip's pool does not decode.
+    async fn emission_status(token: auth::Token) -> RpcResult<Option<EmissionStatus>>;
 
     /******** PEER INTERACTIONS ********/
 
@@ -1768,6 +1806,11 @@ pub trait RPC {
     /// `fee` represents the fee in native coins to pay the miner who mines
     /// the block that initially confirms the resulting transaction.
     ///
+    /// Baryon: with `fee` set to `None`, the node pays the least fee that
+    /// covers the burn of the transaction's weight, on the Baryon networks
+    /// only; elsewhere a fee is required. The fee used is the kernel's fee of
+    /// the returned transaction (public test network, default fee).
+    ///
     /// A list of the encoded transaction notifications is also returned. The
     /// relevant notifications should be sent to the transaction receiver(s) in
     /// case `Offchain` notification is used for any output(s).
@@ -1817,8 +1860,8 @@ pub trait RPC {
     /// // which reveals, publicly, the UTXOs of all inputs.
     /// let accept_lustrations = false;
     /// #
-    /// // Max fee
-    /// let fee : NativeCurrencyAmount = NativeCurrencyAmount::coins(10);
+    /// // Max fee (`None`: the default fee, on the Baryon networks)
+    /// let fee : Option<NativeCurrencyAmount> = Some(NativeCurrencyAmount::coins(10));
     /// #
     /// // neptune-core server sends token to a single recipient
     /// let send_result = client.send(context::current(), token, outputs, change_policy, fee, accept_lustrations).await??;
@@ -1829,7 +1872,7 @@ pub trait RPC {
         token: auth::Token,
         outputs: Vec<OutputFormat>,
         change_policy: ChangePolicy,
-        fee: NativeCurrencyAmount,
+        fee: Option<NativeCurrencyAmount>,
         accept_lustrations: bool,
     ) -> RpcResult<TxCreationArtifacts>;
 
@@ -2366,9 +2409,8 @@ impl RPC for NeptuneRPCServer {
         log_slow_scope!(fn_name!());
         token.auth(&self.valid_tokens)?;
 
-        let listen_port = self.state.cli().own_listen_port();
-        let listen_for_peers_ip = self.state.cli().peer_listen_addr;
-        Ok(listen_port.map(|port| SocketAddr::new(listen_for_peers_ip, port)))
+        // Baryon: see `Args::own_listen_address_for_peers`.
+        Ok(self.state.cli().own_listen_address_for_peers())
     }
 
     // documented in trait. do not add doc-comment.
@@ -2412,6 +2454,7 @@ impl RPC for NeptuneRPCServer {
                 tip_digest,
                 vec![],
                 false,
+                self.state.cli().network,
             )
         }))
     }
@@ -2556,6 +2599,7 @@ impl RPC for NeptuneRPCServer {
             tip_digest,
             sibling_blocks,
             is_canonical,
+            self.state.cli().network,
         )))
     }
 
@@ -3496,7 +3540,7 @@ impl RPC for NeptuneRPCServer {
         token: auth::Token,
         outputs: Vec<OutputFormat>,
         change_policy: ChangePolicy,
-        fee: NativeCurrencyAmount,
+        fee: Option<NativeCurrencyAmount>,
         accept_lustrations: bool,
     ) -> RpcResult<TxCreationArtifacts> {
         log_slow_scope!(fn_name!());
@@ -4501,14 +4545,18 @@ impl RPC for NeptuneRPCServer {
         log_slow_scope!(fn_name!());
         token.auth(&self.valid_tokens)?;
 
-        Ok(self
-            .state
-            .lock_guard()
-            .await
+        let state = self.state.lock_guard().await;
+        if !state.chain.is_archival_node() {
+            return Err(error::RpcError::Failed(
+                SUPPLY_NEEDS_AN_ARCHIVAL_NODE.to_string(),
+            ));
+        }
+        state
             .chain
             .archival_state()
             .circulating_supply()
-            .await)
+            .await
+            .ok_or_else(|| error::RpcError::Failed(SUPPLY_FIGURE_UNKNOWN.to_string()))
     }
 
     // documented in trait. do not add doc-comment.
@@ -4520,14 +4568,18 @@ impl RPC for NeptuneRPCServer {
         log_slow_scope!(fn_name!());
         token.auth(&self.valid_tokens)?;
 
-        Ok(self
-            .state
-            .lock_guard()
-            .await
+        let state = self.state.lock_guard().await;
+        if !state.chain.is_archival_node() {
+            return Err(error::RpcError::Failed(
+                SUPPLY_NEEDS_AN_ARCHIVAL_NODE.to_string(),
+            ));
+        }
+        state
             .chain
             .archival_state()
             .max_supply()
-            .await)
+            .await
+            .ok_or_else(|| error::RpcError::Failed(SUPPLY_FIGURE_UNKNOWN.to_string()))
     }
 
     // documented in trait. do not add doc-comment.
@@ -4539,14 +4591,35 @@ impl RPC for NeptuneRPCServer {
         log_slow_scope!(fn_name!());
         token.auth(&self.valid_tokens)?;
 
-        Ok(self
-            .state
-            .lock_guard()
-            .await
+        let state = self.state.lock_guard().await;
+        if !state.chain.is_archival_node() {
+            return Err(error::RpcError::Failed(
+                SUPPLY_NEEDS_AN_ARCHIVAL_NODE.to_string(),
+            ));
+        }
+        state
             .chain
             .archival_state()
             .burned_supply()
-            .await)
+            .await
+            .ok_or_else(|| error::RpcError::Failed(SUPPLY_FIGURE_UNKNOWN.to_string()))
+    }
+
+    // documented in trait. do not add doc-comment.
+    async fn emission_status(
+        self,
+        _context: tarpc::context::Context,
+        token: auth::Token,
+    ) -> RpcResult<Option<EmissionStatus>> {
+        log_slow_scope!(fn_name!());
+        token.auth(&self.valid_tokens)?;
+
+        let network = self.state.cli().network;
+        let state = self.state.lock_guard().await;
+        Ok(emission::emission_status(
+            network,
+            state.chain.tip().header(),
+        ))
     }
 
     // documented in trait. do not add doc-comment.
@@ -5087,7 +5160,7 @@ mod tests {
                 token,
                 vec![output],
                 ChangePolicy::ExactChange,
-                NativeCurrencyAmount::one_nau(),
+                Some(NativeCurrencyAmount::one_nau()),
                 true,
             )
             .await;
@@ -5106,7 +5179,7 @@ mod tests {
                 token,
                 vec![my_output],
                 ChangePolicy::ExactChange,
-                NativeCurrencyAmount::one_nau(),
+                Some(NativeCurrencyAmount::one_nau()),
                 true,
             )
             .await;
@@ -5727,12 +5800,17 @@ mod tests {
                 .archival_state()
                 .block_belongs_to_canonical_chain(genesis_hash)
                 .await,
+            network,
         );
 
         assert!(
             genesis_block_info.num_announcements.is_zero(),
             "Genesis block contains no announcements. Block info must reflect that."
         );
+
+        // Baryon: no emission figures on an upstream network.
+        assert_eq!(None, genesis_block_info.emission_pool);
+        assert_eq!(None, genesis_block_info.max_coinbase);
 
         let tip_block_info = BlockInfo::new(
             global_state.chain.tip(),
@@ -5744,6 +5822,7 @@ mod tests {
                 .archival_state()
                 .block_belongs_to_canonical_chain(tip_hash)
                 .await,
+            network,
         );
 
         // should find genesis block by Genesis selector
@@ -6026,7 +6105,7 @@ mod tests {
                 token,
                 vec![output],
                 ChangePolicy::ExactChange,
-                NativeCurrencyAmount::zero(),
+                Some(NativeCurrencyAmount::zero()),
                 accept_lustrations,
             )
             .await
@@ -6647,7 +6726,7 @@ mod tests {
                                 KeyType::ViewingAddress,
                                 UtxoNotificationMedium::OffChain,
                             ),
-                            fee,
+                            Some(fee),
                             accept_lustrations,
                         )
                         .await
@@ -6838,7 +6917,7 @@ mod tests {
                             KeyType::ViewingAddress,
                             UtxoNotificationMedium::OffChain,
                         ),
-                        fee,
+                        Some(fee),
                         accept_lustrations,
                     )
                     .await
@@ -6875,7 +6954,7 @@ mod tests {
                                 bob_token,
                                 vec![output],
                                 ChangePolicy::exact_change(),
-                                NativeCurrencyAmount::zero(),
+                                Some(NativeCurrencyAmount::zero()),
                                 accept_lustrations,
                             )
                             .await
@@ -7008,7 +7087,7 @@ mod tests {
                         token,
                         outputs.clone().take(i).collect(),
                         ChangePolicy::ExactChange,
-                        fee,
+                        Some(fee),
                         accept_lustrations,
                     )
                     .await
@@ -7025,6 +7104,85 @@ mod tests {
                 worker::send_to_many(recipient_key_type).await?;
             }
             Ok(())
+        }
+
+        /// Baryon (docs/design/emission.md, 5.3): the Baryon networks have no
+        /// lustration, so `send` that does not accept lustrations pays from
+        /// the coinbase of block 1. Those UTXOs lie in the AOCL's batch 0,
+        /// which every lustration threshold binds.
+        #[traced_test]
+        #[apply(shared_tokio_runtime)]
+        async fn send_from_the_earliest_coinbase_needs_no_lustration_on_baryon() {
+            use neptune_mutator_set::shared::BATCH_SIZE;
+
+            let mut rng = StdRng::seed_from_u64(5042);
+            let network = Network::BaryonTestnetMock;
+            let mut rpc_server = test_rpc_server(
+                WalletEntropy::new_pseudorandom(rng.random()),
+                2,
+                cli_args::Args::default_with_network(network),
+            )
+            .await;
+            let token = cookie_token(&rpc_server).await;
+
+            let SpendingKey::Generation(key) = rpc_server
+                .state
+                .lock_guard_mut()
+                .await
+                .wallet_state
+                .next_unused_spending_key(KeyType::Generation)
+                .await
+            else {
+                panic!("must be generation key");
+            };
+            let (block_1, composer_utxos) =
+                make_mock_block(&Block::genesis(network), None, key, rng.random(), network);
+            rpc_server
+                .state
+                .set_new_self_composed_tip(block_1, composer_utxos)
+                .await
+                .unwrap();
+
+            // The wallet's coins are the coinbase of block 1, in batch 0.
+            let earliest_coins = {
+                let state = rpc_server.state.lock_guard().await;
+                assert_eq!(None, state.chain.lustration_threshold());
+                let wallet_status = state.get_wallet_status_for_tip().await;
+                wallet_status.spendable_inputs(Timestamp::now())
+            };
+            assert!(!earliest_coins.is_empty());
+            assert!(earliest_coins
+                .iter()
+                .all(|coin| coin.aocl_leaf_index < u64::from(BATCH_SIZE)));
+
+            let recipient: ReceivingAddress =
+                GenerationReceivingAddress::derive_from_seed(rng.random()).into();
+            let accept_lustrations = false;
+            let artifacts = rpc_server
+                .clone()
+                .send(
+                    context::current(),
+                    token,
+                    vec![OutputFormat::AddressAndAmount(
+                        recipient,
+                        NativeCurrencyAmount::coins(1),
+                    )],
+                    ChangePolicy::default(),
+                    None,
+                    accept_lustrations,
+                )
+                .await
+                .unwrap();
+
+            let kernel = &artifacts.transaction.kernel;
+            assert!(!kernel.inputs.is_empty());
+            for input in &kernel.inputs {
+                assert_eq!(0, input.absolute_indices.aocl_range().unwrap().0);
+            }
+            assert!(!kernel
+                .announcements
+                .iter()
+                .any(|announcement| announcement.looks_like_lustration()));
         }
 
         mod worker {
@@ -7188,7 +7346,7 @@ mod tests {
                             KeyType::ViewingAddress,
                             UtxoNotificationMedium::OffChain,
                         ),
-                        fee,
+                        Some(fee),
                         accept_lustrations,
                     )
                     .await;
@@ -7222,6 +7380,151 @@ mod tests {
 
                 Ok(())
             }
+        }
+    }
+
+    /// Baryon (docs/design/emission.md, 5.4): the emission status and the
+    /// supply calls over tarpc.
+    mod emission_rpc {
+        use neptune_archive::block_index::BlockIndexKey;
+        use neptune_consensus::block::emission;
+        use neptune_consensus::block::emission::BARYON_EMISSION_CAP_NAU;
+        use neptune_consensus::block::test_helpers::invalid_empty_block_with_announcements;
+        use neptune_consensus::transaction::announcement::Announcement;
+
+        use super::*;
+
+        async fn baryon_rpc_server() -> NeptuneRPCServer {
+            test_rpc_server(
+                WalletEntropy::new_random(),
+                2,
+                cli_args::Args::default_with_network(Network::BaryonTestnetMock),
+            )
+            .await
+        }
+
+        fn burning_block(parent: &Block, network: Network) -> Block {
+            invalid_empty_block_with_announcements(
+                parent,
+                network,
+                vec![Announcement::new(vec![bfe!(1); 2_000])],
+            )
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn emission_status_reads_the_tip_header() {
+            let network = Network::BaryonTestnetMock;
+            let mut rpc_server = baryon_rpc_server().await;
+            let token = cookie_token(&rpc_server).await;
+
+            let at_genesis = rpc_server
+                .clone()
+                .emission_status(context::current(), token)
+                .await
+                .unwrap()
+                .unwrap();
+            let coin = NativeCurrencyAmount::coin_as_nau();
+            assert_eq!(BlockHeight::genesis(), at_genesis.height);
+            assert!(at_genesis.emission_pool.is_zero());
+            assert!(at_genesis.net_issued.is_zero());
+            assert_eq!(
+                NativeCurrencyAmount::from_nau(128 * coin),
+                at_genesis.next_max_coinbase
+            );
+            assert!(at_genesis.proofs_mocked);
+
+            // After a block that claims nothing and burns, the status follows
+            // the new tip's pool.
+            let block1 = burning_block(&Block::genesis(network), network);
+            rpc_server.state.set_new_tip(block1.clone()).await.unwrap();
+            let after = rpc_server
+                .clone()
+                .emission_status(context::current(), token)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(block1.header().height, after.height);
+            assert_eq!(
+                block1.header().pow.emission_pool().unwrap(),
+                after.emission_pool
+            );
+            assert!(after.emission_pool.to_nau() > 128 * coin);
+            assert!(after.net_issued.is_negative());
+
+            // The supply calls agree with the totals.
+            assert_eq!(
+                emission::block_burn(&block1.body().transaction_kernel).unwrap(),
+                rpc_server
+                    .clone()
+                    .burned_supply(context::current(), token)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                NativeCurrencyAmount::from_nau(BARYON_EMISSION_CAP_NAU),
+                rpc_server
+                    .clone()
+                    .max_supply(context::current(), token)
+                    .await
+                    .unwrap()
+            );
+            assert!(rpc_server
+                .clone()
+                .circulating_supply(context::current(), token)
+                .await
+                .unwrap()
+                .is_zero());
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn emission_status_is_none_off_the_baryon_networks() {
+            let rpc_server = test_rpc_server(
+                WalletEntropy::new_random(),
+                2,
+                cli_args::Args::default_with_network(Network::Main),
+            )
+            .await;
+            let token = cookie_token(&rpc_server).await;
+            assert_eq!(
+                None,
+                rpc_server
+                    .emission_status(context::current(), token)
+                    .await
+                    .unwrap()
+            );
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn an_unknown_supply_figure_is_an_error_not_zero() {
+            let network = Network::BaryonTestnetMock;
+            let mut rpc_server = baryon_rpc_server().await;
+            let token = cookie_token(&rpc_server).await;
+            let block1 = burning_block(&Block::genesis(network), network);
+            rpc_server.state.set_new_tip(block1.clone()).await.unwrap();
+
+            rpc_server
+                .state
+                .lock_guard_mut()
+                .await
+                .chain
+                .archival_state_mut()
+                .block_index_db
+                .delete(BlockIndexKey::EmissionTotals(block1.hash()))
+                .await;
+            assert!(rpc_server
+                .clone()
+                .burned_supply(context::current(), token)
+                .await
+                .is_err());
+            assert!(rpc_server
+                .clone()
+                .circulating_supply(context::current(), token)
+                .await
+                .is_err());
+            assert!(rpc_server
+                .max_supply(context::current(), token)
+                .await
+                .is_ok());
         }
     }
 }

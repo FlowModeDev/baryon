@@ -1,6 +1,6 @@
 # Modified by the Baryon project, 2026: the dependency on
 # baryon-randomx, for the proof of work of the Baryon networks; homepage and
-# repository point at Baryon.
+# repository point at Baryon; the feature rehearsal-genesis.
 
 [package]
 name = "neptune-consensus"
@@ -27,6 +27,10 @@ arbitrary-impls = [
 
 # exposes mock proof/data constructors used by the mock RPC layer.
 mock-rpc = []
+
+# Baryon: a rehearsal build of the test network's launch; see the feature of
+# the same name in neptune-primitives. Never in a release; off by default.
+rehearsal-genesis = ["neptune-primitives/rehearsal-genesis"]
 
 # defines and implements TritonProgramSpecification for various programs
 spec = []

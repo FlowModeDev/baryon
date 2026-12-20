@@ -1,6 +1,7 @@
 // Modified by the Baryon project, 2026: on the Baryon networks an
 // upgrader leaves enough of a raised transaction's fee to pay its burn
-// (docs/design/emission.md, 2.4).
+// (docs/design/emission.md, 2.4); the upgrade job of a primitive witness is
+// `None`, not a panic, for a capability that cannot raise it.
 
 use std::sync::Arc;
 
@@ -437,25 +438,24 @@ impl UpgradeJob {
     ///
     /// Since [PrimitiveWitness] contains secret data, this upgrade job can only
     /// be used for transactions that originate locally.
+    ///
+    /// Baryon: `None` for a capability that cannot raise the witness,
+    /// PrimitiveWitness or LockScript, where upstream panics inside the main
+    /// loop.
     pub(super) fn from_primitive_witness(
         tx_proving_capability: TxProvingCapability,
         primitive_witness: PrimitiveWitness,
-    ) -> UpgradeJob {
+    ) -> Option<UpgradeJob> {
         match tx_proving_capability {
             TxProvingCapability::ProofCollection => {
-                UpgradeJob::PrimitiveWitnessToProofCollection(PrimitiveWitnessToProofCollection {
-                    primitive_witness,
-                })
+                Some(UpgradeJob::PrimitiveWitnessToProofCollection(
+                    PrimitiveWitnessToProofCollection { primitive_witness },
+                ))
             }
-            TxProvingCapability::SingleProof => {
-                UpgradeJob::PrimitiveWitnessToSingleProof(PrimitiveWitnessToSingleProof {
-                    primitive_witness,
-                })
-            }
-            TxProvingCapability::PrimitiveWitness => {
-                panic!("Client cannot have primitive witness capability only")
-            }
-            TxProvingCapability::LockScript => todo!("TODO: Add support for this"),
+            TxProvingCapability::SingleProof => Some(UpgradeJob::PrimitiveWitnessToSingleProof(
+                PrimitiveWitnessToSingleProof { primitive_witness },
+            )),
+            TxProvingCapability::PrimitiveWitness | TxProvingCapability::LockScript => None,
         }
     }
 
@@ -1691,7 +1691,8 @@ mod tests {
                 panic!("Expected PW-backed tx");
             };
             let pw_to_tx_upgrade_job =
-                UpgradeJob::from_primitive_witness(proving_capability, pw.to_owned());
+                UpgradeJob::from_primitive_witness(proving_capability, pw.to_owned())
+                    .expect("a capability that raises a witness");
             pw_to_tx_upgrade_job
                 .handle_upgrade(
                     TritonVmJobQueue::get_instance(),
@@ -1777,7 +1778,8 @@ mod tests {
                 panic!("Expected PW-backed tx");
             };
 
-            let upgrade_job = UpgradeJob::from_primitive_witness(proving_capability, pw.to_owned());
+            let upgrade_job = UpgradeJob::from_primitive_witness(proving_capability, pw.to_owned())
+                .expect("a capability that raises a witness");
 
             // Before handle upgrade completes, a new block comes in. Making the
             // method have to do more work.

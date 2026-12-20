@@ -1,4 +1,5 @@
-# Modified by the Baryon project, 2026: homepage and repository point at Baryon.
+# Modified by the Baryon project, 2026: homepage and repository point at
+# Baryon; the feature rehearsal-genesis.
 
 [package]
 name = "neptune-core-cli"
@@ -23,6 +24,17 @@ eula = false
 [[bin]]
 name = "neptune-cli"
 path = "src/main.rs"
+
+[features]
+# Baryon: a rehearsal build of the test network's launch; see the feature of
+# the same name in neptune-primitives. The client takes it as well, so that
+# its offline commands find the rehearsal's data directory and genesis-info
+# reports the rehearsal genesis. Never in a release; off by default.
+rehearsal-genesis = [
+    "neptune-cash/rehearsal-genesis",
+    "neptune-consensus/rehearsal-genesis",
+    "neptune-primitives/rehearsal-genesis",
+]
 
 [dependencies]
 

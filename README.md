@@ -30,10 +30,12 @@
 Baryon is an experimental proof-of-work cryptocurrency node. It is a fork of
 [Neptune Core](https://github.com/Neptune-Crypto/neptune-core), the reference
 implementation of Neptune Cash, and keeps its privacy model: amounts, senders
-and receivers are hidden by default, within the limits listed in section 8.3 of
-the [technical paper](docs/paper/baryon-technical-paper.md), and spending and
-block validity are proven with STARK proofs over
+and receivers are hidden on chain by default, and spending and block validity
+are proven with STARK proofs over
 [Triton VM](https://github.com/TritonVM/triton-vm).
+This privacy has limits. For example, an observer connected to many nodes can
+often tell which node sent a payment. Section 8.3 of the
+[technical paper](docs/paper/baryon-technical-paper.md) lists them.
 Baryon changes the proof of work and the issuance rules.
 
 ## Status
@@ -85,13 +87,27 @@ Baryon changes the proof of work and the issuance rules.
 <img src="docs/assets/supply.svg" width="100%" alt="Issuance at a glance: a subsidy of 128 coins per block for blocks 1 to 160,814; the subsidy halves every 160,815 blocks, about 3 years at the target interval of 588 seconds; each block may claim the emission pool divided by 2^18 on top of its subsidy; no premine and no developer allocation.">
 
 - **Private transactions, inherited from Neptune.** Amounts, senders and
-  receivers are hidden by default, with known limits: a receiver identifier
-  links the payments sent to one address, and an input hides only among
-  outputs of about the same age (technical paper, section 8.3). Transactions
-  and blocks carry STARK proofs
-  produced with Triton VM; the mutator set hides which outputs a transaction
-  spends. See section 3 of the
-  [technical paper](docs/paper/baryon-technical-paper.md).
+  receivers are hidden on chain by default. Transactions and blocks carry
+  STARK proofs produced with Triton VM; the mutator set hides which outputs a
+  transaction spends. See section 3 of the
+  [technical paper](docs/paper/baryon-technical-paper.md). The main limits,
+  all listed in its section 8.3:
+  - The node has no Tor or similar relay. A node sends a new payment straight
+    to its peers, so an observer connected to many nodes can often tell
+    which node sent it.
+  - A receiver identifier links the payments sent to one address.
+  - A mining node's rewards go to a fixed address, so the blocks that one
+    wallet mined can be grouped.
+  - The peers that relay a payment before it is in a block can usually tell
+    its change from the payment, and they can still tell after the block.
+    A transaction backed by a proof collection also shows them the script
+    hashes of the coins it spends; the test network does not relay such
+    transactions.
+  - An input hides only among outputs of about the same age.
+  - The seed node that a test-network release will name is to keep its peer
+    data in memory only. Like every peer, it sees which IP address announced
+    each payment to it, and through its relay it sees who reaches whom. See
+    section 11 of the [guide](docs/running-a-test-node.md#11-what-the-seed-keeps).
 - **RandomX mining on ordinary processors.** On the Baryon networks the proof
   of work is [RandomX](https://github.com/tevador/RandomX), an algorithm
   designed for general-purpose CPUs, instead of Neptune's Tip5 hash. In its
@@ -220,14 +236,12 @@ wallet; half of every reward is locked for three years. With the node running:
 wallet. To pay an address:
 
 ```sh
-./target/release/neptune-cli send-to-many --fee 0.01 <address>:<amount>
+./target/release/neptune-cli send-to-many <address>:<amount>
 ```
 
-The wallet refuses a fee that does not cover the transaction's burn and names
-the least fee; send again with at least that fee. Coins of a chain's earliest
-blocks reveal their amount when spent, so a payment that uses them needs
-`--accept-lustrations` (section 5.5 of the
-[technical paper](docs/paper/baryon-technical-paper.md)).
+Without `--fee`, the wallet pays the least fee that covers the transaction's
+burn. A fee you choose yourself must cover the burn too: the wallet refuses a
+lower one and names the least fee.
 
 Each step in detail, with restoring a wallet and paying a second wallet of your
 own: [docs/running-a-test-node.md](docs/running-a-test-node.md).
@@ -242,7 +256,8 @@ own: [docs/running-a-test-node.md](docs/running-a-test-node.md).
 | [docs/design/emission.md](docs/design/emission.md) | Halving schedule, cap, fee burn and the emission pool |
 | [docs/design/emission-check/](docs/design/emission-check/) | Independent recomputation of the emission arithmetic |
 | [docs/design/upgrades.md](docs/design/upgrades.md) | Proposal for protocol upgrades (not built) |
-| [docs/running-a-test-node.md](docs/running-a-test-node.md) | Building, running and mining on a local test network; the wallet, rewards and payments |
+| [docs/design/test-network.md](docs/design/test-network.md) | The test network's difficulty rule, ports, bootstrap entry, chain tag and peer options |
+| [docs/running-a-test-node.md](docs/running-a-test-node.md) | Building, running and mining on a local test network; the wallet, rewards and payments; what the seed of a public test network will keep |
 | [node/](node/) | The node: Neptune Core v0.21.0 with Baryon's changes |
 | [GOVERNANCE.md](GOVERNANCE.md) | How decisions are made and how rules change |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute |

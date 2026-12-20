@@ -16,8 +16,9 @@ from its genesis block, and mines on it.
 
 The binaries, the data directory and the default ports still carry Neptune's
 names (`neptune-core`, `neptune-cli`, `~/.local/share/neptune/`, ports
-9798-9801). They will change with the rename planned before any public
-network.
+9799-9801). They will change with the rename planned before any public
+network. Neptune's legacy peer port, 9798, is not used on the Baryon
+networks.
 
 ## 1. What you need
 
@@ -118,7 +119,8 @@ wallet's secret seed. To see the path later:
 The wallet commands that read files directly (`generate-wallet`,
 `which-wallet`, `export-seed-phrase`, `import-seed-phrase`,
 `nth-receiving-address` and others) take a `--network` option whose default is
-upstream's main network: pass `--network baryon-testnet-mock` to them. If the
+the Baryon test network, `baryon-testnet-mock`. This guide passes it anyway;
+that does no harm, and it keeps the commands right for older releases. If the
 node runs with `--data-dir <DIR>`, give `neptune-cli` the same option, before
 the command name (`neptune-cli --data-dir <DIR> which-wallet ...`).
 
@@ -239,36 +241,25 @@ total time-locked: 192.00000000 NPT
 To pay one address, or several at once:
 
 ```sh
-./target/release/neptune-cli send-to-many --fee 0.01 <address>:<amount>
-./target/release/neptune-cli send-to-many --fee 0.01 <address>:<amount> <address>:<amount>
+./target/release/neptune-cli send-to-many <address>:<amount>
+./target/release/neptune-cli send-to-many <address>:<amount> <address>:<amount>
 ```
 
 Amounts and the fee are in coins. The command prints `Successfully created
 transaction` and the transaction's id. The transaction waits in the mempool
 (`neptune-cli mempool-tx-count`) until a block includes it.
 
-- **The fee must cover the burn.** Each block burns part of its fees
-  ([docs/design/emission.md](design/emission.md)). The wallet refuses a fee
-  that does not pay the transaction's burn and names the least fee, for
-  example: `fee 0.00000000 does not pay this transaction's burn; the least fee
-  is 0.00045490`. Send again with `--fee` at least that amount.
-- **Early coins may need `--accept-lustrations`.** A spent coin must reveal
-  its amount when it could be one of block 1's coins (lustration, section 5.5
-  of the [technical paper](paper/baryon-technical-paper.md)). Because a spent
-  coin hides which output it was only among outputs of about the same age,
-  this applies to the coins of a chain's earliest blocks, and less and less
-  often to those of the next few hundred blocks. The wallet leaves such coins
-  out; when the others do not cover the payment, it refuses with
-  `Transaction requires lustration`. To pay with them anyway:
-
-  ```sh
-  ./target/release/neptune-cli send-to-many --fee 0.01 --accept-lustrations <address>:<amount>
-  ```
-
-  On a new chain the early payments almost always need it. The amounts revealed
-  this way can add up to at most 128 coins on a network; past that, coins that
-  must reveal their amount cannot be spent. This is an open question of the
-  paper (Q4).
+- **The fee covers the burn.** Each block burns part of its fees
+  ([docs/design/emission.md](design/emission.md)). Without `--fee`, the wallet
+  pays the least fee that covers the burn of the transaction it builds. With
+  `--fee`, it refuses a fee that does not pay the burn and names the least
+  fee, for example: `fee 0.00000000 does not pay this transaction's burn; the
+  least fee is 0.00045490`. Send again with `--fee` at least that amount, or
+  without `--fee`.
+- **Early coins are spent like any other.** No coin has to reveal its amount
+  when it is spent: the Baryon networks do not use Neptune's lustration rule
+  (section 5.5 of the [technical paper](paper/baryon-technical-paper.md)), and
+  the inherited option `--accept-lustrations` has no effect on them.
 - **The receiver sees it after synchronising.** A payment reaches the
   receiver's wallet once it is in a block and the receiver's node has that
   block; their `confirmed-available-balance` then includes it. A payment
@@ -299,8 +290,11 @@ On each other machine:
   --tx-proving-capability=singleproof --compose --guess
 ```
 
-Port 9801 is the default libp2p TCP port (`--tcp-port`). Connections are made
-over libp2p only; an address on the legacy port 9798 is not dialed.
+Peers connect over libp2p only: on TCP port 9801 (`--tcp-port`) and with
+QUIC on UDP port 9800 (`--quic-port`). On the Baryon networks the node opens
+no listener on the legacy port 9798, and `--peer-port` has no effect. The RPC
+port, 9799, listens on 127.0.0.1 only. So a firewall in front of a node that
+listens needs to let in only TCP port 9801 and UDP port 9800.
 
 Take care with the listening node:
 
@@ -309,15 +303,21 @@ Take care with the listening node:
   `--max-num-peers`.
 - The inherited network stack includes libp2p's UPnP support, with no option
   to turn it off yet: a node listening on a local-network address may ask your
-  router to forward its port from the internet. Block ports 9798-9801 at your
-  router or firewall if you do not want the node reachable from outside.
+  router to forward its port from the internet. Block TCP port 9801 and UDP
+  port 9800 at your router or firewall if you do not want the node reachable
+  from outside.
+- The test network has no bootstrap entry yet. Once a release names the
+  project's seed node, a node without `--restrict-peers-to-list` dials it by
+  itself. To keep your listening node off the seed, add `--no-bootstrap`. It
+  still learns the addresses its peers tell it, so connect it only to nodes
+  of your own.
 
 To run two nodes on one machine, give the second its own data directory and
 ports, and point `neptune-cli` at its RPC port:
 
 ```sh
 ./target/release/neptune-core --network baryon-testnet-mock \
-  --data-dir ~/baryon-node-2 --peer-port 19798 --rpc-port 19799 \
+  --data-dir ~/baryon-node-2 --rpc-port 19799 \
   --quic-port 19800 --tcp-port 19801 \
   --peer-listen-addr 127.0.0.1 --restrict-peers-to-list \
   --peer /ip4/127.0.0.1/tcp/9801
@@ -340,11 +340,11 @@ so that a second node can connect to it:
 ```
 
 Start the second node as above, with `--data-dir ~/baryon-node-2` and the
-ports 19798-19801; it makes its own wallet. Then, in another terminal:
+ports 19799-19801; it makes its own wallet. Then, in another terminal:
 
 ```sh
 ./target/release/neptune-cli --port 19799 next-receiving-address
-./target/release/neptune-cli send-to-many --fee 0.01 --accept-lustrations <that address>:1
+./target/release/neptune-cli send-to-many <that address>:1
 ./target/release/neptune-cli --port 19799 confirmed-available-balance
 ```
 
@@ -374,3 +374,53 @@ block, and says so. To start anew, stop the node, move the `databases/` and
 
 Coins of a discarded chain are gone. They had no value and they do not carry
 over.
+
+## 11. What the seed keeps
+
+There is no public test network yet. When there is one, a release will name
+one seed node, run by the project, that new nodes dial to join. This section
+says what that seed will keep and what it can see.
+
+The seed will run with `--ephemeral-peer-data`. Then it keeps peer data in
+memory only, and loses it whenever it restarts:
+
+- the peers connected to it, while they are connected: IP address and port,
+  peer id, connection times and version;
+- its address book: up to 1,000 peer ids, with the addresses each one
+  announces, its versions and when it was seen;
+- the IP addresses it saw each peer connect from, for up to 2,000 peer ids;
+- bans, which last 48 hours, at most 10,000 of them;
+- bad standings of IP addresses, kept for 48 hours after the last offence,
+  at most 10,000 of them;
+- the routing table of its peer discovery (Kademlia);
+- relay reservations, for an hour each;
+- the transactions waiting in its mempool.
+
+On disk it keeps its identity key, the chain, the wallet that every node
+makes, and the cookie for its RPC port. With `--ephemeral-peer-data` its log
+holds errors only, and the log is to be kept for a short time; a rare error
+line can name a peer.
+
+What others can learn through the seed:
+
+- **Your addresses.** Your node tells its peers the addresses it listens on.
+  Anyone can ask the seed's peer discovery for the peer ids and addresses it
+  knows.
+- **Who reaches whom.** A node that cannot be reached directly can be reached
+  through a relay: every node offers one unless it runs with
+  `--disable-relay-server`, and the seed is to offer it. The seed then sees
+  which peer connects to which through it.
+- **Who sent a payment.** Like every peer, the seed sees which IP address
+  announced each payment to it (section 7.4 of the
+  [technical paper](paper/baryon-technical-paper.md)).
+
+The seed's host restarts from time to time, for instance for system updates.
+Each restart loses the seed's bans and standings. Nodes dial the seed again
+once it is back; a node whose dials keep failing waits longer between them,
+two minutes at the start and at most an hour.
+
+Any node on the Baryon networks can use `--ephemeral-peer-data`. Without it,
+a node keeps its address book and black list in `network/address-book.json`
+and `network/blacklist.json` in its data directory, and the standings of IP
+addresses in `databases/banned_ips`. With it, the node refuses to start while
+any of these exists, and names them: move them away, then start it again.

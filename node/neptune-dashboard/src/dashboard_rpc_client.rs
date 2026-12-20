@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the dashboard gives the node's `send`
+// its fee, which is now optional (public test network, default fee).
+
 use std::net::IpAddr;
 use std::ops::Deref;
 
@@ -207,9 +210,17 @@ impl DashboardRpcClient {
         accept_lustrations: bool,
     ) -> ::core::result::Result<RpcResult<TxCreationArtifacts>, ::tarpc::client::RpcError> {
         match self {
+            // Baryon: the node's fee is optional; the dashboard gives one.
             DashboardRpcClient::Authentic(rpcclient) => {
                 rpcclient
-                    .send(ctx, token, outputs, change_policy, fee, accept_lustrations)
+                    .send(
+                        ctx,
+                        token,
+                        outputs,
+                        change_policy,
+                        Some(fee),
+                        accept_lustrations,
+                    )
                     .await
             }
 

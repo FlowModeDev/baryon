@@ -2,7 +2,9 @@
 // network (docs/design/emission.md, section 1.4); so do the mutator set
 // after a block and the block test helpers; a test that a Baryon block's return
 // pool follows from its parent's (rule 2.z; docs/design/emission.md, 2.3 and
-// 4.2).
+// 4.2); `first_lustration_block` gives an option, since the Baryon networks
+// have no lustration (docs/design/emission.md, 5.3);
+// it carries the test of upstream neptune-core's fix 6850a17d of 2026-12-09.
 
 use itertools::Itertools;
 use neptune_consensus::block::arbitrary_kernel as block_with_arbkernel;
@@ -585,7 +587,9 @@ async fn bad_lustration_status_encoding_fails_2m(
     let network = Network::Main;
     let (b_prev, ts, rness) = s;
 
-    prop_assume!(b_prev.header().height > ConsensusRuleSet::first_lustration_block(network));
+    prop_assume!(
+        b_prev.header().height > ConsensusRuleSet::first_lustration_block(network).unwrap()
+    );
 
     let mut b_new = fake_valid_successor_for_tests(&b_prev, ts, rness, network).await;
     b_new.set_unparseable_lustration_status();
@@ -611,7 +615,9 @@ async fn bad_lustration_status_encoding_fails_parent_2n(
     let network = Network::Main;
     let (mut b_prev, ts, rness) = s;
 
-    prop_assume!(b_prev.header().height > ConsensusRuleSet::first_lustration_block(network));
+    prop_assume!(
+        b_prev.header().height > ConsensusRuleSet::first_lustration_block(network).unwrap()
+    );
 
     let mut b_new = fake_valid_successor_for_tests(&b_prev, ts, rness, network).await;
     b_prev.set_unparseable_lustration_status();
@@ -652,7 +658,9 @@ async fn bad_lustration_status_aocl_threshold_2q(
     let network = Network::Testnet(42);
     let (mut b_prev, ts, rness) = s;
 
-    prop_assume!(b_prev.header().height > ConsensusRuleSet::first_lustration_block(network));
+    prop_assume!(
+        b_prev.header().height > ConsensusRuleSet::first_lustration_block(network).unwrap()
+    );
     let parent_lustration_status = LustrationStatus::default();
     b_prev.set_lustration_status(parent_lustration_status);
 
@@ -683,7 +691,9 @@ async fn bad_lustration_status_counter_2p(
     let network = Network::Main;
     let (mut b_prev, ts, rness) = s;
 
-    prop_assume!(b_prev.header().height > ConsensusRuleSet::first_lustration_block(network));
+    prop_assume!(
+        b_prev.header().height > ConsensusRuleSet::first_lustration_block(network).unwrap()
+    );
     let parent_lustration_status = LustrationStatus {
         max_lustrating_aocl_leaf_index: 101,
         counter: NativeCurrencyAmount::coins(600),
@@ -818,7 +828,9 @@ async fn lustration_counter_exceeds_initial_value_2s(
     let network = Network::Main;
     let (mut b_prev, ts, rness) = s;
 
-    prop_assume!(b_prev.header().height > ConsensusRuleSet::first_lustration_block(network));
+    prop_assume!(
+        b_prev.header().height > ConsensusRuleSet::first_lustration_block(network).unwrap()
+    );
     let parent_lustration_status = LustrationStatus {
         max_lustrating_aocl_leaf_index: 101,
         counter: NativeCurrencyAmount::coins(600),
@@ -891,6 +903,24 @@ async fn lustrating_more_than_the_counter_holds_2r() {
 }
 
 #[tokio::test]
+async fn lustrating_a_negative_amount_2r() {
+    let network = Network::Testnet(1);
+    let (parent, block, now) = block_spending_lustration_bound_inputs(
+        NativeCurrencyAmount::coins(1),
+        &[-NativeCurrencyAmount::coins(2)],
+        true,
+        network,
+    )
+    .await;
+
+    let err = block.validate(&parent, now, network).await.err().unwrap();
+    assert!(
+        matches!(err, BlockValidationError::NegativeLustrationCounter { .. }),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
 async fn lustrated_amount_out_of_range_is_an_unknown_lustration_problem() {
     // Two lustrations of the entire coin supply each; their sum does not fit
     // in the amount type.
@@ -937,7 +967,7 @@ async fn block_spending_lustration_bound_inputs(
     };
     parent.set_lustration_status(lustration_status);
     assert!(
-        parent.header().height.next() > ConsensusRuleSet::first_lustration_block(network),
+        parent.header().height.next() > ConsensusRuleSet::first_lustration_block(network).unwrap(),
         "the block tested must be past the block that initializes the counter"
     );
 

@@ -1,3 +1,14 @@
+// Modified by the Baryon project, 2026: `emission-status`, and a note on
+// stderr with supply figures from a network whose proofs are mocked
+// (docs/design/emission.md, 5.4); `send` and `send-to-many` may leave the
+// fee to the node and print the fee paid (public test network, default fee); a
+// test that the help of `--accept-lustrations` says it has no effect on the
+// Baryon networks (docs/design/emission.md, 5.3); the wallet commands that run
+// without a node default to the Baryon test network, and `generate-wallet`
+// names the network it used; `genesis-info`, without a node, prints a
+// network's compiled genesis digest, chain tag, build kind and bootstrap
+// entries.
+
 pub(crate) mod command;
 pub(crate) mod models;
 mod parser;
@@ -29,6 +40,8 @@ use neptune_cash::application::rpc::server::mempool_transaction_info::MempoolTra
 use neptune_cash::application::rpc::server::RPCClient;
 use neptune_cash::state::wallet::wallet_status::WalletStatus;
 use neptune_cash::state::wallet::wallet_status::WalletStatusExportFormat;
+use neptune_consensus::block::chain_tag::chain_tag;
+use neptune_consensus::block::Block;
 use neptune_mempool::transaction_kernel_id::Txid;
 use neptune_mutator_set::addition_record::AdditionRecord;
 use neptune_primitives::block_height::BlockHeight;
@@ -36,6 +49,7 @@ use neptune_primitives::block_selector::BlockSelector;
 use neptune_primitives::block_selector::BlockSelectorLiteral;
 use neptune_primitives::data_directory::DataDirectory;
 use neptune_primitives::network::Network;
+use neptune_primitives::network::REHEARSAL_GENESIS;
 use neptune_primitives::timestamp::Timestamp;
 use neptune_wallet::address::KeyType;
 use neptune_wallet::address::ReceivingAddress;
@@ -59,6 +73,7 @@ use crate::command::mining::MiningCommand;
 use crate::command::network::NetworkCommand;
 use crate::command::node::NodeCommand;
 use crate::command::payment::PaymentCommand;
+use crate::command::statistics;
 use crate::command::statistics::StatisticsCommand;
 use crate::command::wallet::quarry::RescanQuarry;
 use crate::command::wallet::WalletCommand;
@@ -128,6 +143,12 @@ async fn main() -> Result<()> {
             }
             bail!("Unknown shell. Pass --shell <bash|zsh|fish|...> or set $SHELL.")
         }
+        Command::Blockchain(BlockchainCommand::GenesisInfo { network }) => {
+            for line in genesis_info_lines(*network) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         Command::Wallet(WalletCommand::WhichWallet { network }) => {
             let wallet_dir =
                 DataDirectory::get(args.data_dir.clone(), *network)?.wallet_directory_path();
@@ -151,9 +172,11 @@ async fn main() -> Result<()> {
             let wallet_file_context = WalletFileContext::read_from_file_or_create(&wallet_dir)?;
 
             if wallet_file_context.wallet_is_new {
-                println!("New wallet generated.");
+                println!("New wallet generated for {network}.");
             } else {
-                println!("Not generating a new wallet because an existing one is present already.");
+                println!(
+                    "Not generating a new wallet for {network} because an existing one is present already."
+                );
             }
 
             println!(
@@ -162,7 +185,7 @@ async fn main() -> Result<()> {
             );
 
             println!(
-                "To display the seed phrase, run `{} export-seed-phrase`.",
+                "To display the seed phrase, run `{} export-seed-phrase --network {network}`.",
                 std::env::args().next().unwrap()
             );
 
@@ -510,6 +533,7 @@ async fn main() -> Result<()> {
 
     match args.command {
         Command::Completions { .. }
+        | Command::Blockchain(BlockchainCommand::GenesisInfo { .. })
         | Command::Wallet(
             WalletCommand::GenerateWallet { .. }
             | WalletCommand::WhichWallet { .. }
@@ -819,16 +843,28 @@ async fn main() -> Result<()> {
         Command::Statistics(StatisticsCommand::CirculatingSupply) => {
             let circulating_supply = client.circulating_supply(ctx, token).await??;
             println!("{}", circulating_supply.display_lossless());
+            note_mocked_proofs(&client, ctx, token).await?;
         }
 
         Command::Statistics(StatisticsCommand::MaxSupply) => {
             let max_supply = client.max_supply(ctx, token).await??;
             println!("{}", max_supply.display_lossless());
+            note_mocked_proofs(&client, ctx, token).await?;
         }
 
         Command::Statistics(StatisticsCommand::BurnedSupply) => {
             let burned_supply = client.burned_supply(ctx, token).await??;
             println!("{}", burned_supply.display_lossless());
+            note_mocked_proofs(&client, ctx, token).await?;
+        }
+
+        Command::Statistics(StatisticsCommand::EmissionStatus) => {
+            match client.emission_status(ctx, token).await?? {
+                Some(status) => {
+                    println!("{}", statistics::emission_status_lines(&status).join("\n"))
+                }
+                None => println!("{}", statistics::NO_EMISSION_STATUS),
+            }
         }
 
         /******** PEER INTERACTIONS ********/
@@ -994,7 +1030,7 @@ async fn main() -> Result<()> {
             let receiving_address = ReceivingAddress::from_bech32m(&address, network)?;
 
             // abort early on negative fee
-            if fee.is_negative() {
+            if fee.is_some_and(|fee| fee.is_negative()) {
                 eprintln!("Fee must be non-negative.");
                 bail!("Failed to create transaction.");
             }
@@ -1025,12 +1061,13 @@ async fn main() -> Result<()> {
                 "Successfully created transaction: {}",
                 tx_artifacts.transaction().txid()
             );
+            println!("Fee: {}", tx_artifacts.transaction().kernel.fee);
 
             process_utxo_notifications(
                 &data_directory,
                 network,
                 tx_artifacts.all_offchain_notifications(),
-                Some(receiver_tag),
+                receiver_tag,
             )?
         }
         Command::Payment(PaymentCommand::SendToMany {
@@ -1083,6 +1120,7 @@ async fn main() -> Result<()> {
                         "Successfully created transaction: {}",
                         tx_artifacts.transaction().txid()
                     );
+                    println!("Fee: {}", tx_artifacts.transaction().kernel.fee);
 
                     process_utxo_notifications(
                         &data_directory,
@@ -1410,6 +1448,23 @@ async fn find_addition_record_in_mempool(
     Ok(None)
 }
 
+/// Baryon: writes the mock-proof note to stderr where the node's network has
+/// mocked proofs, so that stdout keeps one number.
+async fn note_mocked_proofs(
+    client: &RPCClient,
+    ctx: context::Context,
+    token: auth::Token,
+) -> Result<()> {
+    if client
+        .emission_status(ctx, token)
+        .await??
+        .is_some_and(|status| status.proofs_mocked)
+    {
+        eprintln!("{}", statistics::MOCK_PROOFS_NOTE);
+    }
+    Ok(())
+}
+
 // processes utxo-notifications in TxParams outputs, if any.
 //
 // 1. find off-chain-serialized outputs and add metadata
@@ -1533,6 +1588,43 @@ fn print_seed_phrase_dialog(wallet_secret: SecretKeyMaterial) {
     }
 }
 
+/// Baryon: what `genesis-info` prints for `network`, one `key: value` per
+/// line, computed from what this build compiles in, without a node: the
+/// network; the digest of its genesis block, in hex; its chain tag, or
+/// `none` on a network without one; `rehearsal_build: yes` for a build made
+/// with the cargo feature `rehearsal-genesis`, `no` otherwise; and one
+/// `bootstrap` line per pinned bootstrap entry of a Baryon network, or
+/// `bootstrap: none`. Upstream's networks keep their bootstrap lists in the
+/// node, which this does not show.
+fn genesis_info_lines(network: Network) -> Vec<String> {
+    let tag = chain_tag(network).unwrap_or_else(|| "none".to_string());
+    let rehearsal = if REHEARSAL_GENESIS { "yes" } else { "no" };
+    let mut lines = vec![
+        format!("network: {network}"),
+        format!(
+            "genesis_digest: {}",
+            Block::genesis_digest(network).to_hex()
+        ),
+        format!("chain_tag: {tag}"),
+        format!("rehearsal_build: {rehearsal}"),
+    ];
+
+    if !network.is_baryon_family() {
+        lines.push("bootstrap: upstream's list, not shown".to_string());
+    } else if network.baryon_bootstrap_peers().is_empty() {
+        lines.push("bootstrap: none".to_string());
+    } else {
+        lines.extend(
+            network
+                .baryon_bootstrap_peers()
+                .iter()
+                .map(|entry| format!("bootstrap: {entry}")),
+        );
+    }
+
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -1577,5 +1669,208 @@ mod tests {
             "expected many dispatched subcommands, found {}",
             dispatched.len()
         );
+    }
+
+    /// Baryon (public test network, default fee): `send <address> <amount>`
+    /// parses with no fee, no receiver tag and on-chain notifications, and the
+    /// options set each of them.
+    #[test]
+    fn send_takes_an_address_and_an_amount_and_options() {
+        use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
+
+        let parse = |options: &[&str]| {
+            let args = [&["neptune-cli", "send", "an-address", "1.5"][..], options].concat();
+            let Command::Payment(PaymentCommand::Send {
+                address,
+                amount,
+                fee,
+                accept_lustrations,
+                receiver_tag,
+                notify_self,
+                notify_other,
+            }) = Config::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected the send command");
+            };
+            assert_eq!("an-address", address);
+            assert_eq!(NativeCurrencyAmount::coins_from_str("1.5").unwrap(), amount);
+            (
+                fee,
+                accept_lustrations,
+                receiver_tag,
+                notify_self,
+                notify_other,
+            )
+        };
+
+        assert_eq!(
+            (
+                None,
+                false,
+                None,
+                UtxoNotificationMedium::OnChain,
+                UtxoNotificationMedium::OnChain,
+            ),
+            parse(&[])
+        );
+        assert_eq!(
+            (
+                Some(NativeCurrencyAmount::coins_from_str("0.01").unwrap()),
+                true,
+                Some("bob".to_string()),
+                UtxoNotificationMedium::OffChain,
+                UtxoNotificationMedium::OffChain,
+            ),
+            parse(&[
+                "--fee",
+                "0.01",
+                "--accept-lustrations",
+                "--receiver-tag",
+                "bob",
+                "--notify-self",
+                "off-chain",
+                "--notify-other",
+                "off-chain",
+            ])
+        );
+    }
+
+    /// Baryon (docs/design/emission.md, 5.3): every command that takes
+    /// `--accept-lustrations` says in its help that the option has no effect
+    /// on the Baryon networks, which have no lustration.
+    #[test]
+    fn accept_lustrations_help_says_it_has_no_effect_on_baryon() {
+        let config = Config::command();
+        for name in ["send", "send-to-many", "consolidate"] {
+            let help = config
+                .find_subcommand(name)
+                .unwrap_or_else(|| panic!("no command {name}"))
+                .get_arguments()
+                .find(|arg| arg.get_id() == "accept_lustrations")
+                .and_then(|arg| arg.get_help())
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            assert!(
+                help.contains("No effect on the Baryon networks"),
+                "{name}: {help}"
+            );
+        }
+    }
+
+    /// Every command that takes `--network` itself, because it runs without a
+    /// node, defaults to the Baryon test network, the node's own default: a
+    /// command without `--network` must not read the wallet in another
+    /// network's data directory.
+    #[test]
+    fn offline_wallet_commands_default_to_the_baryon_test_network() {
+        let config = Config::command();
+        let mut checked = Vec::new();
+        for command in config.get_subcommands() {
+            let Some(network) = command
+                .get_arguments()
+                .find(|arg| arg.get_id() == "network")
+            else {
+                continue;
+            };
+            let defaults = network
+                .get_default_values()
+                .iter()
+                .map(|value| value.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                vec![Network::BaryonTestnetMock.to_string()],
+                defaults,
+                "{}",
+                command.get_name()
+            );
+            checked.push(command.get_name().to_string());
+        }
+        for name in [
+            "generate-wallet",
+            "which-wallet",
+            "export-seed-phrase",
+            "import-seed-phrase",
+            "genesis-info",
+        ] {
+            assert!(
+                checked.iter().any(|c| c == name),
+                "{name} takes no --network"
+            );
+        }
+    }
+
+    /// Baryon: `genesis-info` parses with the Baryon test network as its
+    /// default and prints, one `key: value` per line, the network, the
+    /// compiled genesis digest, the chain tag (`none` upstream), whether this
+    /// is a rehearsal build, and the compiled bootstrap entries.
+    #[test]
+    fn genesis_info_prints_the_compiled_genesis_of_a_network() {
+        let parse = |options: &[&str]| {
+            let args = [&["neptune-cli", "genesis-info"][..], options].concat();
+            let Command::Blockchain(BlockchainCommand::GenesisInfo { network }) =
+                Config::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected the genesis-info command");
+            };
+            network
+        };
+        assert_eq!(Network::BaryonTestnetMock, parse(&[]));
+        assert_eq!(Network::Main, parse(&["--network", "main"]));
+
+        let values = |lines: &[String], key: &str| -> Vec<String> {
+            let prefix = format!("{key}: ");
+            lines
+                .iter()
+                .filter_map(|line| line.strip_prefix(&prefix))
+                .map(ToString::to_string)
+                .collect()
+        };
+        let rehearsal = if REHEARSAL_GENESIS { "yes" } else { "no" };
+
+        let network = Network::BaryonTestnetMock;
+        let lines = genesis_info_lines(network);
+        for line in &lines {
+            let key = line.split_once(": ").map(|(name, _)| name);
+            assert!(
+                matches!(
+                    key,
+                    Some(
+                        "network"
+                            | "genesis_digest"
+                            | "chain_tag"
+                            | "rehearsal_build"
+                            | "bootstrap"
+                    )
+                ),
+                "{line}"
+            );
+        }
+        assert_eq!(vec!["baryon-testnet-mock"], values(&lines, "network"));
+        assert_eq!(
+            vec![Block::genesis_digest(network).to_hex()],
+            values(&lines, "genesis_digest")
+        );
+        assert_eq!(
+            vec![chain_tag(network).unwrap()],
+            values(&lines, "chain_tag")
+        );
+        assert_eq!(vec![rehearsal], values(&lines, "rehearsal_build"));
+        let entries = network.baryon_bootstrap_peers();
+        let expected_bootstrap = if entries.is_empty() {
+            vec!["none".to_string()]
+        } else {
+            entries.iter().map(ToString::to_string).collect()
+        };
+        assert_eq!(expected_bootstrap, values(&lines, "bootstrap"));
+
+        let main_lines = genesis_info_lines(Network::Main);
+        assert_eq!(vec!["main"], values(&main_lines, "network"));
+        assert_eq!(
+            vec![Block::genesis_digest(Network::Main).to_hex()],
+            values(&main_lines, "genesis_digest")
+        );
+        assert_eq!(vec!["none"], values(&main_lines, "chain_tag"));
+        assert_eq!(vec![rehearsal], values(&main_lines, "rehearsal_build"));
+        assert_eq!(1, values(&main_lines, "bootstrap").len());
     }
 }

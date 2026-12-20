@@ -3,7 +3,8 @@
 // (docs/design/emission.md, 1.4); on the Baryon networks the guesser's
 // reward is the fee minus the burn, and the node records none of its own
 // transactions whose fee does not pay its burn (docs/design/emission.md, 2.3,
-// 2.4).
+// 2.4); on the Baryon networks the node's handshake carries its chain tag and
+// no legacy listen port (docs/design/test-network.md).
 
 pub mod block_selector;
 pub mod blockchain_state;
@@ -48,6 +49,7 @@ use mining::mining_status::GuessingWorkInfo;
 use mining::mining_status::MiningStatus;
 use neptune_consensus::block::block_header::BlockHeader;
 use neptune_consensus::block::block_header::BlockHeaderWithBlockHashWitness;
+use neptune_consensus::block::chain_tag::chain_tag;
 use neptune_consensus::block::emission;
 use neptune_consensus::block::guesser_receiver_data::GuesserReceiverData;
 use neptune_consensus::block::mutator_set_update::MutatorSetUpdate;
@@ -2191,9 +2193,12 @@ impl GlobalState {
             is_archival_node: self.chain.is_archival_node(),
             is_bootstrapper_node: false,
             timestamp: SystemTime::now(),
-            extra_data: HandshakeData::extra_data(
+            // Baryon: on the Baryon networks the chain tag follows the flags
+            // (docs/design/test-network.md); upstream's networks have none.
+            extra_data: HandshakeData::extra_data_with_chain_tag(
                 relay_transactions,
                 serve_ams.then(|| self.cli().archival_mutator_set_work()),
+                chain_tag(self.cli().network).as_deref(),
             ),
         }
     }
@@ -4289,7 +4294,7 @@ mod tests {
             .await;
             let no_incoming_connections = cli_args::Args {
                 max_num_peers: 0,
-                ..Default::default()
+                ..cli_args::Args::default_with_network(network)
             };
             bob.set_cli(no_incoming_connections).await;
 
@@ -4299,6 +4304,57 @@ mod tests {
                 .await
                 .get_own_handshakedata();
             assert!(handshake_data.listen_port.is_none());
+        }
+
+        /// Baryon: the Baryon networks have no legacy listener, so the
+        /// handshake names no listen port (docs/design/test-network.md).
+        #[traced_test]
+        #[apply(shared_tokio_runtime)]
+        async fn handshakes_listen_port_is_none_on_the_baryon_test_network() {
+            let network = Network::BaryonTestnetMock;
+            let bob = mock_genesis_global_state(
+                2,
+                WalletEntropy::devnet_wallet(),
+                cli_args::Args::default_with_network(network),
+            )
+            .await;
+
+            let handshake_data = bob
+                .global_state_lock
+                .lock_guard()
+                .await
+                .get_own_handshakedata();
+            assert!(handshake_data.listen_port.is_none());
+        }
+
+        /// Baryon: on the Baryon test network the handshake carries the
+        /// chain tag after its two flags; upstream's networks carry none.
+        #[apply(shared_tokio_runtime)]
+        async fn own_handshake_carries_the_chain_tag_on_the_baryon_test_network() {
+            for (network, relays) in [
+                (Network::BaryonTestnetMock, true),
+                (Network::BaryonTestnetMock, false),
+                (Network::Main, true),
+            ] {
+                let cli = cli_args::Args {
+                    blocks_only: !relays,
+                    ..cli_args::Args::default_with_network(network)
+                };
+                let state = mock_genesis_global_state(2, WalletEntropy::devnet_wallet(), cli).await;
+                let handshake = state.lock_guard().await.get_own_handshakedata();
+
+                assert_eq!(
+                    chain_tag(network).as_deref(),
+                    handshake.chain_tag(),
+                    "{network}"
+                );
+                assert_eq!(network.is_baryon_family(), handshake.chain_tag().is_some());
+                assert_eq!(relays, handshake.relays_transactions(), "{network}");
+                let flags: String = handshake.extra_data.chars().take(2).collect();
+                let expected =
+                    HandshakeData::extra_data(relays, handshake.archival_mutator_set_work());
+                assert_eq!(expected.as_str(), flags, "{network}");
+            }
         }
     }
 

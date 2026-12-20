@@ -1,3 +1,7 @@
+// Modified by the Baryon project, 2026: `emission_status`, and an error for
+// emission figures that the node does not know (docs/design/emission.md, 5.4);
+// the fee of `send` is optional (public test network, default fee).
+
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -115,6 +119,10 @@ pub enum RpcError {
     #[error("Access to this endpoint is restricted")]
     RestrictedAccess,
 
+    // Baryon (docs/design/emission.md, 5.4).
+    #[error("This emission figure is unknown on this node")]
+    EmissionFiguresUnknown,
+
     // Application-level errors
     #[error("Internal response timed out: {0:?}.")]
     Timeout(Duration),
@@ -220,6 +228,21 @@ pub trait RpcApi: Sync + Send {
         &self,
         request: TipAnnouncementsRequest,
     ) -> RpcResult<TipAnnouncementsResponse>;
+
+    /// Baryon: the emission figures after the tip, read from its header alone
+    /// (docs/design/emission.md, 5.4): the pool, what the halving schedule
+    /// issued, coins claimed by coinbases minus coins burned, the cap, and the
+    /// next block's subsidy, pool release, largest coinbase and the height of
+    /// the next change of the subsidy. `None` off the Baryon networks and where
+    /// the tip's pool does not decode. On a network with mocked proofs nothing
+    /// attests these figures; `proofsMocked` says so.
+    async fn emission_status(&self) -> RpcResult<EmissionStatusResponse> {
+        self.emission_status_call(EmissionStatusRequest {}).await
+    }
+    async fn emission_status_call(
+        &self,
+        request: EmissionStatusRequest,
+    ) -> RpcResult<EmissionStatusResponse>;
 
     /* Archival */
 
@@ -726,11 +749,14 @@ pub trait RpcApi: Sync + Send {
         request: CountSentTransactionsAtBlockRequest,
     ) -> RpcResult<CountSentTransactionsAtBlockResponse>;
 
+    /// Baryon: with `fee` set to `None`, the node pays the least fee that
+    /// covers the burn of the transaction's weight, on the Baryon networks
+    /// only (public test network, default fee).
     #[expect(clippy::too_many_arguments)]
     async fn send(
         &self,
         amount: RpcNativeCurrencyAmount,
-        fee: RpcNativeCurrencyAmount,
+        fee: Option<RpcNativeCurrencyAmount>,
         to_address: String,
         min_input_confirmations: Option<usize>,
         max_num_inputs: Option<usize>,

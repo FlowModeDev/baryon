@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the fee transaction gives its fee to
+// a constructor whose fee is optional (public test network, default fee).
+
 use neptune_consensus::transaction::transaction_kernel::TransactionKernel;
 use neptune_consensus::transaction::transaction_proof::TransactionProofType;
 use neptune_consensus::transaction::validity::neptune_proof::Proof;
@@ -74,7 +77,7 @@ impl TransactionInitiator {
             .construct_transaction_mutable_state(
                 Vec::<OutputFormat>::new(),
                 ChangePolicy::default(),
-                amount,
+                Some(amount),
                 timestamp,
                 false,
                 InputSelectionPolicy::default(),

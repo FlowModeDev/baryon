@@ -9,7 +9,9 @@
 //! Stage 3 of the implementation plan in section 7.1 of that document made
 //! the native rules use it (2.y, 2.z, the coinbase bound), and the node's
 //! relay, mempool, composer, proof upgrader and wallet; stage 4 made the
-//! block program use it. Some callers run on blocks that were
+//! block program use it; stage 5 added the figures that the node's RPCs and
+//! CLI report (section 5.4): [`EmissionStatus`], [`block_emission`] and
+//! [`parent_pool_of`]. Some callers run on blocks that were
 //! not validated, so every function that can fail returns `None` instead of
 //! panicking.
 //!
@@ -28,8 +30,12 @@ use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::block_height::BLOCKS_PER_GENERATION;
 use neptune_primitives::network::Network;
 use num_traits::CheckedSub;
+use serde::Deserialize;
+use serde::Serialize;
+use tasm_lib::twenty_first::math::b_field_element::BFieldElement;
 use tasm_lib::twenty_first::math::bfield_codec::BFieldCodec;
 
+use crate::block::block_header::BlockHeader;
 use crate::transaction::transaction_kernel::TransactionKernel;
 use crate::type_scripts::native_currency_amount::NativeCurrencyAmount;
 
@@ -65,6 +71,15 @@ pub const BURN_WORDS_PER_OUTPUT: u64 = 5;
 /// The weight of a block that burns nothing: enough for the default
 /// composer's coinbase transaction, so that the subsidy is not burned.
 pub const BURN_FREE_WORDS: u64 = 1024;
+
+/// The window, in blocks, over which the node estimates the mining rewards
+/// that are still time-locked: the lock period of three years
+/// (`MINING_REWARD_TIME_LOCK_PERIOD`, 94,670,208 s) over the target block
+/// interval of 588 s, rounded up. The locks end at timestamps, not heights:
+/// where blocks come slower than the target on average, an estimate over
+/// this window still counts locks that have ended (docs/design/emission.md,
+/// 5.4).
+pub const BARYON_LOCK_WINDOW_BLOCKS: u64 = 161_004;
 
 /// The subsidy `H(n)` of a block of this height on this network: 128 coins,
 /// halved once per generation of 160,815 blocks. On the Baryon networks the
@@ -216,6 +231,173 @@ pub fn gobble_limit(network: Network, kernel: &TransactionKernel) -> NativeCurre
         .and_then(burn_of)
         .and_then(|floor| kernel.fee.checked_sub(&floor))
         .unwrap_or_default()
+}
+
+/// Baryon: the pool of a block's parent, from the block's own public
+/// figures: `P_(n-1) = P_n - H(n) - B_n + C_n`, the inverse of
+/// [`next_pool`]. `None` for the genesis block, which has no parent, and
+/// where the arithmetic overflows or gives a negative pool, which no valid
+/// chain has.
+pub fn parent_pool_of(
+    network: Network,
+    height: BlockHeight,
+    pool: NativeCurrencyAmount,
+    burn: NativeCurrencyAmount,
+    coinbase: NativeCurrencyAmount,
+) -> Option<NativeCurrencyAmount> {
+    if height.is_genesis() {
+        return None;
+    }
+    let parent_pool = pool
+        .to_nau()
+        .checked_sub(scheduled_subsidy(network, height).to_nau())?
+        .checked_sub(burn.to_nau())?
+        .checked_add(coinbase.to_nau())?;
+    (parent_pool >= 0).then(|| NativeCurrencyAmount::from_nau(parent_pool))
+}
+
+/// Baryon: what one block adds to the totals that the node keeps along the
+/// chain (docs/design/emission.md, 5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockEmission {
+    /// The burn `B` that consensus counts out of the block's fee.
+    pub burn: NativeCurrencyAmount,
+
+    /// An estimate, from below, of the mining rewards that the block locks
+    /// for three years; see [`block_emission`].
+    pub locked_estimate: NativeCurrencyAmount,
+}
+
+/// Baryon: the [`BlockEmission`] of a block whose transaction has this
+/// kernel. `None` where the burn does not compute, or where the fee is
+/// negative, the fee does not cover the burn or the coinbase is negative:
+/// no valid Baryon block has any of these.
+///
+/// The locked estimate is `floor((fee - B) / 2) + floor(max(0, C - fee) / 2)`.
+/// The fee term is the guesser's half, locked as the block kernel's
+/// `guesser_fee_utxos` locks it. The composer pays the guesser's share `g`
+/// as the fee of its coinbase transaction and must lock half of the rest,
+/// `C - g`; `g <= fee` when no merged transaction has a negative fee, so
+/// half of `C - fee` is a lower bound for that part. Counting `C / 2` as
+/// well, as a draft of the specification did, would count `g` twice.
+pub fn block_emission(kernel: &TransactionKernel) -> Option<BlockEmission> {
+    let burn = block_burn(kernel)?;
+    let fee = kernel.fee.to_nau();
+    let coinbase = kernel.coinbase.map_or(0, |coinbase| coinbase.to_nau());
+    if fee < burn.to_nau() || coinbase < 0 {
+        return None;
+    }
+
+    let guesser_locked = (fee - burn.to_nau()) / 2;
+    let composer_locked = coinbase.checked_sub(fee)?.max(0) / 2;
+    let locked_estimate = guesser_locked.checked_add(composer_locked)?;
+
+    Some(BlockEmission {
+        burn,
+        locked_estimate: NativeCurrencyAmount::from_nau(locked_estimate),
+    })
+}
+
+/// Baryon: the public emission figures after a block, which the node's RPCs
+/// and CLI report (docs/design/emission.md, 5.4). Every figure follows from
+/// the block's header and the constants of this module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmissionStatus {
+    /// The height of the block.
+    pub height: BlockHeight,
+
+    /// The pool `P_h` after the block.
+    pub emission_pool: NativeCurrencyAmount,
+
+    /// `M(h)`: what the halving schedule has issued up to this height.
+    pub scheduled_issuance: NativeCurrencyAmount,
+
+    /// `M(h) - P_h`: the coins that coinbases claimed minus the coins that
+    /// blocks burned, so far. Signed: a mock-proof network attests nothing,
+    /// and its figure can be negative.
+    pub net_issued: NativeCurrencyAmount,
+
+    /// The cap on everything the schedule issues.
+    pub emission_cap: NativeCurrencyAmount,
+
+    /// `H(h + 1)`: the subsidy of the next block.
+    pub next_subsidy: NativeCurrencyAmount,
+
+    /// `P_h >> 18`: what the pool releases to the next block.
+    pub next_pool_release: NativeCurrencyAmount,
+
+    /// `H(h + 1) + (P_h >> 18)`: the largest coinbase of the next block.
+    pub next_max_coinbase: NativeCurrencyAmount,
+
+    /// The height of the next block whose subsidy differs from the next
+    /// block's; `None` once the subsidy is zero.
+    pub next_subsidy_change_height: Option<BlockHeight>,
+
+    /// Whether this network's proofs are mocked: nothing attests figures
+    /// from such a network.
+    pub proofs_mocked: bool,
+
+    /// The burn per word of weight, `beta`.
+    pub burn_nau_per_word: NativeCurrencyAmount,
+
+    /// The weight of a block that burns nothing.
+    pub burn_free_words: u64,
+
+    /// Words of burn weight per input.
+    pub burn_words_per_input: u64,
+
+    /// Words of burn weight per output.
+    pub burn_words_per_output: u64,
+
+    /// The pool releases `P / pool_release_divisor` per block, rounded down.
+    pub pool_release_divisor: u64,
+}
+
+/// Baryon: the [`EmissionStatus`] after the block with this header. `None`
+/// off the Baryon networks, and where the header's pool does not decode.
+/// Reads nothing but the header.
+pub fn emission_status(network: Network, header: &BlockHeader) -> Option<EmissionStatus> {
+    if !network.is_baryon_family() {
+        return None;
+    }
+
+    let height = header.height;
+    let pool = header.pow.emission_pool().ok()?;
+    let next_height = height.next();
+    let scheduled_issuance = scheduled_supply(network, height);
+
+    Some(EmissionStatus {
+        height,
+        emission_pool: pool,
+        scheduled_issuance,
+        net_issued: NativeCurrencyAmount::from_nau(scheduled_issuance.to_nau() - pool.to_nau()),
+        emission_cap: NativeCurrencyAmount::from_nau(BARYON_EMISSION_CAP_NAU),
+        next_subsidy: scheduled_subsidy(network, next_height),
+        next_pool_release: pool_release(pool),
+        next_max_coinbase: max_coinbase(network, next_height, pool),
+        next_subsidy_change_height: subsidy_change_after(network, next_height),
+        proofs_mocked: network.use_mock_proof(),
+        burn_nau_per_word: NativeCurrencyAmount::from_nau(BURN_NAU_PER_WORD),
+        burn_free_words: BURN_FREE_WORDS,
+        burn_words_per_input: BURN_WORDS_PER_INPUT,
+        burn_words_per_output: BURN_WORDS_PER_OUTPUT,
+        pool_release_divisor: 1 << POOL_RELEASE_SHIFT,
+    })
+}
+
+/// The lowest height above `height` whose subsidy differs from that of
+/// `height`: the start of the next generation. `None` where the subsidy is
+/// already zero.
+fn subsidy_change_after(network: Network, height: BlockHeight) -> Option<BlockHeight> {
+    if scheduled_subsidy(network, height).to_nau() == 0 {
+        return None;
+    }
+    let offset = neptune_primitives::block_height::generation_offset(network);
+    let next_generation = height.get_generation_on(network).checked_add(1)?;
+    let change = next_generation
+        .checked_mul(BLOCKS_PER_GENERATION)?
+        .checked_sub(offset)?;
+    Some(BlockHeight::new(BFieldElement::new(change)))
 }
 
 fn weight_of(inputs: usize, outputs: usize, announcement_words: usize) -> Option<u64> {
@@ -744,5 +926,242 @@ mod tests {
             min_burn_fee_of_counts(7, 1, 401)
         );
         assert_eq!(None, min_burn_fee_of_counts(usize::MAX, 0, 0));
+    }
+
+    #[test]
+    fn lock_window_matches_the_lock_period() {
+        use crate::block::block_kernel::BlockKernel;
+        use crate::block::MINING_REWARD_TIME_LOCK_PERIOD;
+
+        // The guesser's lock and the composer's lock are the same period.
+        assert_eq!(
+            MINING_REWARD_TIME_LOCK_PERIOD,
+            BlockKernel::MINER_REWARD_TIME_LOCK_PERIOD
+        );
+        assert_eq!(94_670_208_000, MINING_REWARD_TIME_LOCK_PERIOD.to_millis());
+        for network in BARYON {
+            let interval = network.target_block_interval().to_millis();
+            assert_eq!(588_000, interval, "{network}");
+            assert_eq!(
+                BARYON_LOCK_WINDOW_BLOCKS,
+                MINING_REWARD_TIME_LOCK_PERIOD
+                    .to_millis()
+                    .div_ceil(interval),
+                "{network}"
+            );
+        }
+    }
+
+    #[test]
+    fn parent_pool_of_inverts_next_pool() {
+        let mut rng = StdRng::seed_from_u64(5550051);
+        for _ in 0..10_000 {
+            let network = BARYON[rng.random_range(0..2)];
+            let height = at(rng.random_range(1..120 * G));
+            let parent_pool = nau(rng.random_range(0..=BARYON_EMISSION_CAP_NAU));
+            let bound = max_coinbase(network, height, parent_pool).to_nau();
+            let coinbase = nau(rng.random_range(0..=bound));
+            let burn = burn_of(rng.random_range(0..1u64 << 21)).unwrap();
+            let subsidy = scheduled_subsidy(network, height);
+            let pool = next_pool(parent_pool, subsidy, burn, coinbase).unwrap();
+            assert_eq!(
+                Some(parent_pool),
+                parent_pool_of(network, height, pool, burn, coinbase),
+                "{network} at {height}"
+            );
+        }
+    }
+
+    #[test]
+    fn parent_pool_of_refuses_what_has_no_parent() {
+        let zero = NativeCurrencyAmount::zero();
+        for network in BARYON {
+            // The genesis block has no parent.
+            assert_eq!(None, parent_pool_of(network, at(0), zero, zero, zero));
+
+            // Block 1 claims nothing and burns nothing: its parent's pool is
+            // its own minus the subsidy, and a smaller pool would need a
+            // negative parent.
+            assert_eq!(
+                Some(zero),
+                parent_pool_of(network, at(1), nau(128 * COIN), zero, zero)
+            );
+            assert_eq!(
+                None,
+                parent_pool_of(network, at(1), nau(128 * COIN - 1), zero, zero)
+            );
+            assert_eq!(
+                None,
+                parent_pool_of(network, at(1), nau(i128::MIN + 1), zero, zero)
+            );
+        }
+    }
+
+    /// A kernel without inputs, of burn weight at most the free weight,
+    /// with this fee and coinbase.
+    fn kernel_paying(fee: i128, coinbase: Option<i128>) -> TransactionKernel {
+        TransactionKernelModifier::default()
+            .fee(nau(fee))
+            .coinbase(coinbase.map(nau))
+            .modify(kernel_with(2, vec![announcement(30)]))
+    }
+
+    #[test]
+    fn block_emission_vectors() {
+        let burn_of_2024_words: i128 = 3_814_697_265_625_000_000_000_000_000;
+
+        // (coinbase C, the guesser's share g, user fees, the locked estimate),
+        // with no burn. A draft of the specification counted
+        // C / 2 + (fee - B) / 2: 96 coins, not 64, where C is 128 and g is 64.
+        for (coinbase, guesser_share, user_fees, locked) in [
+            (128 * COIN, 64 * COIN, 0, 64 * COIN),
+            (128 * COIN, 0, COIN, 64 * COIN),
+            (128 * COIN, 128 * COIN, COIN, 64 * COIN + COIN / 2),
+            (0, 0, 0, 0),
+            (0, 0, 2 * COIN + 1, COIN),
+            (7, 0, 0, 3),
+        ] {
+            let kernel = kernel_paying(guesser_share + user_fees, Some(coinbase));
+            assert_eq!(
+                Some(BlockEmission {
+                    burn: NativeCurrencyAmount::zero(),
+                    locked_estimate: nau(locked),
+                }),
+                block_emission(&kernel),
+                "C {coinbase}, g {guesser_share}, fees {user_fees}"
+            );
+        }
+
+        // No coinbase counts as a coinbase of zero.
+        assert_eq!(
+            Some(nau(COIN)),
+            block_emission(&kernel_paying(2 * COIN, None)).map(|e| e.locked_estimate)
+        );
+
+        // With a burn: the guesser locks half of what the burn leaves, and
+        // the composer's part is half of C minus the whole fee.
+        let heavy = kernel_of_weight(2_024);
+        let paying = |fee: i128, coinbase: i128| {
+            TransactionKernelModifier::default()
+                .fee(nau(fee))
+                .coinbase(Some(nau(coinbase)))
+                .modify(heavy.clone())
+        };
+        assert_eq!(
+            Some(BlockEmission {
+                burn: nau(burn_of_2024_words),
+                locked_estimate: nau(64 * COIN - burn_of_2024_words / 2),
+            }),
+            block_emission(&paying(burn_of_2024_words + 2 * COIN, 128 * COIN))
+        );
+        assert_eq!(
+            Some(nau(64 * COIN - burn_of_2024_words / 2)),
+            block_emission(&paying(burn_of_2024_words, 128 * COIN)).map(|e| e.locked_estimate)
+        );
+
+        // A fee that does not cover the burn, a negative fee or a negative
+        // coinbase: no valid block has one.
+        assert_eq!(None, block_emission(&paying(burn_of_2024_words - 1, 0)));
+        assert_eq!(None, block_emission(&kernel_paying(-1, Some(0))));
+        assert_eq!(None, block_emission(&kernel_paying(COIN, Some(-1))));
+    }
+
+    /// A Baryon header at this height with this pool, from the network's
+    /// genesis header.
+    fn header_at(network: Network, height: u64, pool: NativeCurrencyAmount) -> BlockHeader {
+        let mut header = *Block::genesis(network).header();
+        header.height = at(height);
+        header.pow.set_emission_pool(pool);
+        header
+    }
+
+    #[test]
+    fn emission_status_vectors() {
+        let zero = NativeCurrencyAmount::zero();
+        for network in BARYON {
+            let status = emission_status(network, Block::genesis(network).header()).unwrap();
+            assert_eq!(
+                EmissionStatus {
+                    height: at(0),
+                    emission_pool: zero,
+                    scheduled_issuance: zero,
+                    net_issued: zero,
+                    emission_cap: nau(164_674_047_999_999_999_999_999_999_999_994_049_845),
+                    next_subsidy: nau(128 * COIN),
+                    next_pool_release: zero,
+                    next_max_coinbase: nau(128 * COIN),
+                    next_subsidy_change_height: Some(at(160_815)),
+                    proofs_mocked: network == Network::BaryonTestnetMock,
+                    burn_nau_per_word: nau(3_814_697_265_625_000_000_000_000),
+                    burn_free_words: 1024,
+                    burn_words_per_input: 50,
+                    burn_words_per_output: 5,
+                    pool_release_divisor: 262_144,
+                },
+                status,
+                "{network}"
+            );
+        }
+
+        // Off the Baryon networks there are no such figures.
+        for network in [Network::Main, Network::Testnet(0), Network::RegTest] {
+            assert_eq!(
+                None,
+                emission_status(network, Block::genesis(network).header()),
+                "{network}"
+            );
+        }
+
+        // The pool of section 6.1 of the specification: 10 coins and 12,345
+        // nau, at height 7.
+        let pool = nau(10 * COIN + 12_345);
+        let status =
+            emission_status(Network::Baryon, &header_at(Network::Baryon, 7, pool)).unwrap();
+        assert_eq!(pool, status.emission_pool);
+        assert_eq!(nau(7 * 128 * COIN), status.scheduled_issuance);
+        assert_eq!(nau(7 * 128 * COIN - 10 * COIN - 12_345), status.net_issued);
+        assert_eq!(
+            nau(152_587_890_625_000_000_000_000_000),
+            status.next_pool_release
+        );
+        assert_eq!(
+            nau(128 * COIN + 152_587_890_625_000_000_000_000_000),
+            status.next_max_coinbase
+        );
+
+        // A pool larger than what the schedule issued: a mock-proof network
+        // can show a negative net issue.
+        let status = emission_status(
+            Network::BaryonTestnetMock,
+            &header_at(Network::BaryonTestnetMock, 1, nau(128 * COIN + 5)),
+        )
+        .unwrap();
+        assert_eq!(nau(-5), status.net_issued);
+
+        // A pool that does not decode gives nothing.
+        let negative = header_at(Network::Baryon, 3, nau(-1));
+        assert!(negative.pow.emission_pool().is_err());
+        assert_eq!(None, emission_status(Network::Baryon, &negative));
+    }
+
+    #[test]
+    fn next_subsidy_change_height_vectors() {
+        for network in BARYON {
+            for (height, change) in [
+                (0, Some(160_815)),
+                (160_813, Some(160_815)),
+                (160_814, Some(321_630)),
+                (17_528_833, Some(17_528_835)),
+                (17_528_834, None),
+            ] {
+                let header = header_at(network, height, NativeCurrencyAmount::zero());
+                let status = emission_status(network, &header).unwrap();
+                assert_eq!(
+                    change.map(at),
+                    status.next_subsidy_change_height,
+                    "{network} at {height}"
+                );
+            }
+        }
     }
 }

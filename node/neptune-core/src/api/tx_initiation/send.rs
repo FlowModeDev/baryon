@@ -1,3 +1,7 @@
+// Modified by the Baryon project, 2026: the fee of `send` is optional; with
+// none, the node pays the least fee that covers the burn on the Baryon networks
+// (public test network, default fee).
+
 //! provides an easy-to-use `TransactionSender` with single send() method.
 //!
 //! This is highest-level and easiest to use API for sending a transaction.
@@ -26,7 +30,7 @@
 //!         .send(
 //!             outputs,
 //!             change_policy,
-//!             fee,
+//!             Some(fee),
 //!             Timestamp::now(),
 //!             accept_lustrations,
 //!         ).await
@@ -60,11 +64,15 @@ impl From<GlobalStateLock> for TransactionSender {
 impl TransactionSender {
     // You should call offchain-notifications() on the returned value
     // to retrieve (and store) offchain notifications, if any.
+    //
+    // Baryon: with no `fee`, the node pays the least fee that covers the burn
+    // of the transaction's weight, on the Baryon networks only (see
+    // `TransactionInitiator::send`).
     pub async fn send(
         &mut self,
         outputs: impl IntoIterator<Item = impl Into<OutputFormat>>,
         change_policy: ChangePolicy,
-        fee: NativeCurrencyAmount,
+        fee: Option<NativeCurrencyAmount>,
         timestamp: Timestamp,
         accept_lustrations: bool,
     ) -> Result<TxCreationArtifacts, error::SendError> {

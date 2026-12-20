@@ -1,3 +1,8 @@
+// Modified by the Baryon project, 2026: on the Baryon networks the initial
+// peers are the address book's addresses pinned to the peer id they were
+// learned from, and the network's pinned bootstrap entries
+// (docs/design/test-network.md), which `--no-bootstrap` leaves out.
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs::File;
@@ -125,6 +130,13 @@ pub(crate) struct AddressBook {
     pub(super) book: HashMap<PeerId, Peer>,
     pub(super) filename: PathBuf,
     pub(super) network: Network,
+
+    /// Baryon: the pinned bootstrap entries that
+    /// [`Self::select_initial_peers`] offers after the book's own peers on
+    /// the Baryon networks: the network's, or none with `--no-bootstrap`.
+    /// Empty on upstream's networks. Never saved: the file holds the book.
+    #[serde(skip)]
+    pub(super) bootstrap_entries: Vec<Multiaddr>,
 }
 
 impl Deref for AddressBook {
@@ -142,6 +154,25 @@ impl AddressBook {
             book: HashMap::<PeerId, Peer>::new(),
             filename: file_path.as_ref().to_path_buf(),
             network,
+            bootstrap_entries: baryon_bootstrap_addresses(network),
+        }
+    }
+
+    /// Baryon: this address book without the network's pinned bootstrap
+    /// entries, for `--no-bootstrap`: [`Self::select_initial_peers`] then
+    /// offers only the peers in the book.
+    pub(crate) fn without_bootstrap_entries(self) -> Self {
+        self.with_bootstrap_entries(vec![])
+    }
+
+    /// Baryon: this address book with `entries` as the bootstrap entries
+    /// that [`Self::select_initial_peers`] offers after the book's own peers
+    /// on the Baryon networks; the actor gives the ones of its network
+    /// configuration.
+    pub(crate) fn with_bootstrap_entries(self, entries: Vec<Multiaddr>) -> Self {
+        Self {
+            bootstrap_entries: entries,
+            ..self
         }
     }
 
@@ -303,7 +334,13 @@ impl AddressBook {
     /// Select the top N peers to dial upon restart.
     ///
     /// Prioritizes peers matching our supported protocols and recent activity.
+    ///
+    /// Baryon: on the Baryon networks see [`Self::select_initial_baryon_peers`].
     pub(crate) fn select_initial_peers(&self, limit: usize) -> Vec<Multiaddr> {
+        if self.network.is_baryon_family() {
+            return self.select_initial_baryon_peers(limit);
+        }
+
         let mut scores: Vec<(PeerScore, &Peer)> = self
             .book
             .values()
@@ -360,6 +397,33 @@ impl AddressBook {
             .collect()
     }
 
+    /// Baryon: [`Self::select_initial_peers`] on the Baryon networks
+    /// (docs/design/test-network.md). The same peers are chosen, but each
+    /// address ends in the peer id under which the book holds it, so that a
+    /// dial succeeds only if the same key answers there; an address pinned
+    /// to another peer id is left out. The network's pinned bootstrap entries
+    /// follow, unless `--no-bootstrap` took them out.
+    fn select_initial_baryon_peers(&self, limit: usize) -> Vec<Multiaddr> {
+        let mut scores: Vec<(PeerScore, &PeerId, &Peer)> = self
+            .book
+            .iter()
+            .map(|(peer_id, peer)| (PeerScore::from_peer(peer), peer_id, peer))
+            .collect();
+        scores.sort_by(|(a, _, _), (b, _, _)| b.cmp(a));
+
+        scores
+            .into_iter()
+            .take(limit)
+            .flat_map(|(_, peer_id, peer)| {
+                peer.listen_addresses
+                    .iter()
+                    .filter_map(|address| address.clone().with_p2p(*peer_id).ok())
+                    .collect_vec()
+            })
+            .chain(self.bootstrap_entries.iter().cloned())
+            .collect()
+    }
+
     /// Persists the address book to a JSON file.
     ///
     /// This allows the node to recover its address book after a restart,
@@ -400,6 +464,7 @@ impl AddressBook {
             book,
             filename: path.as_ref().to_path_buf(),
             network,
+            bootstrap_entries: baryon_bootstrap_addresses(network),
         })
     }
 }
@@ -418,6 +483,25 @@ impl PartialEq for AddressBook {
             .collect::<HashSet<_>>();
         lhs == rhs
     }
+}
+
+/// Baryon: the pinned bootstrap entries of the network, parsed
+/// (docs/design/test-network.md). Empty on upstream's networks, whose
+/// bootstrap lists are in [`AddressBook::select_initial_peers`].
+///
+/// # Panics
+///
+/// If an entry does not parse; a test checks every entry.
+pub(crate) fn baryon_bootstrap_addresses(network: Network) -> Vec<Multiaddr> {
+    network
+        .baryon_bootstrap_peers()
+        .iter()
+        .map(|entry| {
+            entry
+                .parse::<Multiaddr>()
+                .expect("bootstrap entries parse; see the tests")
+        })
+        .collect()
 }
 
 /// A helper struct for comparing peer quality without exposing Peer fields.
@@ -469,6 +553,7 @@ mod tests {
                 book,
                 filename: filename.as_ref().to_path_buf(),
                 network,
+                bootstrap_entries: baryon_bootstrap_addresses(network),
             }
         }
 
@@ -516,6 +601,247 @@ mod tests {
         let address_book = AddressBook::new(network, HashMap::new(), "not-loaded.file");
         let bootstrap_peers = address_book.select_initial_peers(10); // no crash
         assert!(!bootstrap_peers.is_empty());
+    }
+
+    /// Baryon: upstream's bootstrap lists are upstream's, byte for byte.
+    #[test]
+    fn upstream_bootstrap_lists_are_unchanged() {
+        let expected: [(Network, &[&str]); 4] = [
+            (
+                Network::Main,
+                &[
+                    "/ip4/139.162.193.206/tcp/9801",
+                    "/ip4/51.15.139.238/tcp/9801",
+                    "/ip6/2001:bc8:17c0:41e:46a8:42ff:fe22:e8e9/tcp/9801",
+                ],
+            ),
+            (
+                Network::Testnet(0),
+                &[
+                    "/ip4/51.15.139.238/tcp/19801",
+                    "/ip6/2001:bc8:17c0:41e:46a8:42ff:fe22:e8e9/tcp/19801",
+                ],
+            ),
+            (Network::TestnetMock, &[]),
+            (Network::RegTest, &[]),
+        ];
+        for (network, entries) in expected {
+            let address_book = AddressBook::new(network, HashMap::new(), "not-loaded.file");
+            let found = address_book
+                .select_initial_peers(10)
+                .iter()
+                .map(ToString::to_string)
+                .collect_vec();
+            assert_eq!(entries.to_vec(), found, "{network}");
+        }
+    }
+
+    /// Whether an IPv4 address is in none of the special-purpose ranges a
+    /// public bootstrap entry must avoid: this host, private, shared (as
+    /// used by carrier-grade NAT and overlay networks), loopback,
+    /// link-local, protocol assignments, documentation, benchmarking,
+    /// multicast and reserved.
+    fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+        let [a, b, c, _] = ip.octets();
+        let special = a == 0
+            || a == 10
+            || (a == 100 && (64..128).contains(&b))
+            || a == 127
+            || (a == 169 && b == 254)
+            || (a == 172 && (16..32).contains(&b))
+            || (a == 192 && b == 0 && (c == 0 || c == 2))
+            || (a == 192 && b == 168)
+            || (a == 198 && (b == 18 || b == 19))
+            || (a == 198 && b == 51 && c == 100)
+            || (a == 203 && b == 0 && c == 113)
+            || a >= 224;
+
+        !special
+    }
+
+    #[test]
+    fn public_ipv4_check_rejects_special_ranges() {
+        for ip in [
+            "0.1.2.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "127.0.0.1",
+            "169.254.1.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.0.0.8",
+            "192.0.2.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.19.255.255",
+            "198.51.100.7",
+            "203.0.113.7",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+        ] {
+            assert!(!is_public_ipv4(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "1.1.1.1",
+            "51.15.139.238",
+            "100.63.255.255",
+            "100.128.0.0",
+            "139.162.193.206",
+            "172.15.0.1",
+            "172.32.0.1",
+            "198.20.0.1",
+            "223.255.255.255",
+        ] {
+            assert!(is_public_ipv4(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    /// Baryon: every bootstrap entry of a Baryon network is a public IPv4
+    /// address on the libp2p TCP port of the seed, pinned to a peer id, and
+    /// no two entries share a peer id: a second entry for the same peer, a
+    /// QUIC one say, would open a duplicate connection
+    /// (docs/design/test-network.md). Holds vacuously while the lists are
+    /// empty.
+    #[test]
+    fn baryon_bootstrap_entries_are_pinned_and_public() {
+        use libp2p::multiaddr::Protocol;
+
+        for network in [Network::Baryon, Network::BaryonTestnetMock] {
+            let mut peer_ids = HashSet::new();
+            let entries = baryon_bootstrap_addresses(network);
+            for entry in &entries {
+                let protocols = entry.iter().collect_vec();
+                let [Protocol::Ip4(ip), Protocol::Tcp(9801), Protocol::P2p(peer_id)] =
+                    protocols.as_slice()
+                else {
+                    panic!("{entry} is not /ip4/<address>/tcp/9801/p2p/<peer id>");
+                };
+                assert!(is_public_ipv4(*ip), "{entry}");
+                assert!(
+                    peer_ids.insert(*peer_id),
+                    "{network}: {entry} repeats a peer id"
+                );
+            }
+            assert_eq!(entries.len(), peer_ids.len(), "{network}");
+        }
+    }
+
+    /// Baryon: with an empty address book, a Baryon node dials its pinned
+    /// bootstrap entries and nothing else.
+    #[test]
+    fn baryon_networks_select_their_pinned_bootstrap_entries() {
+        for network in [Network::Baryon, Network::BaryonTestnetMock] {
+            let address_book = AddressBook::new(network, HashMap::new(), "not-loaded.file");
+            assert_eq!(
+                baryon_bootstrap_addresses(network),
+                address_book.select_initial_peers(10),
+                "{network}"
+            );
+        }
+    }
+
+    /// Baryon: an address book holds its network's pinned bootstrap entries,
+    /// however it is made, and offers them after its own peers; without
+    /// them (`--no-bootstrap`) it offers its own peers only. The entry here
+    /// stands in for the compiled ones, which may be empty.
+    #[test]
+    fn an_address_book_without_bootstrap_entries_offers_its_own_peers_only() {
+        for network in [
+            Network::Main,
+            Network::RegTest,
+            Network::Baryon,
+            Network::BaryonTestnetMock,
+        ] {
+            let path = env::temp_dir().join("address_book_test_not_there.json");
+            for address_book in [
+                AddressBook::new_empty(network, "not-loaded.file"),
+                AddressBook::load_or_new(network, &path).unwrap(),
+            ] {
+                assert_eq!(
+                    baryon_bootstrap_addresses(network),
+                    address_book.bootstrap_entries,
+                    "{network}"
+                );
+                assert!(address_book
+                    .without_bootstrap_entries()
+                    .bootstrap_entries
+                    .is_empty());
+            }
+        }
+
+        let network = Network::BaryonTestnetMock;
+        let seed = PeerId::random();
+        let entry: Multiaddr = format!("/ip4/203.0.113.10/tcp/9801/p2p/{seed}")
+            .parse()
+            .unwrap();
+        let mut address_book = AddressBook::new(network, HashMap::new(), "not-loaded.file");
+        address_book.bootstrap_entries = vec![entry.clone()];
+        let peer_id = PeerId::random();
+        let listen_address: Multiaddr = "/ip4/198.51.100.7/tcp/9801".parse().unwrap();
+        address_book.insert_or_update(
+            peer_id,
+            vec![listen_address.clone()],
+            "neptune-cash/0.0.0".to_string(),
+            "/neptune/-baryon-testnet-mock".to_string(),
+            vec![],
+        );
+        let pinned_peer = listen_address.with_p2p(peer_id).unwrap();
+
+        assert_eq!(
+            vec![pinned_peer.clone(), entry],
+            address_book.select_initial_peers(10)
+        );
+        let without_bootstrap = address_book.without_bootstrap_entries();
+        assert_eq!(
+            vec![pinned_peer],
+            without_bootstrap.select_initial_peers(10)
+        );
+    }
+
+    /// Baryon: on the Baryon test network every initial address ends in the
+    /// peer id the address book holds it under; an address pinned to another
+    /// peer id is left out.
+    #[test]
+    fn every_initial_baryon_address_is_pinned_to_its_peer_id() {
+        use libp2p::multiaddr::Protocol;
+
+        let network = Network::BaryonTestnetMock;
+        let mut address_book = AddressBook::new(network, HashMap::new(), "not-loaded.file");
+        let peers = [PeerId::random(), PeerId::random(), PeerId::random()];
+        let stranger = PeerId::random();
+        for (i, peer_id) in peers.iter().enumerate() {
+            let tcp: Multiaddr = format!("/ip4/203.0.113.{i}/tcp/9801").parse().unwrap();
+            let quic: Multiaddr = format!("/ip4/203.0.113.{i}/udp/9800/quic-v1")
+                .parse()
+                .unwrap();
+            let pinned = tcp.clone().with_p2p(*peer_id).unwrap();
+            let foreign: Multiaddr = format!("/ip4/198.51.100.{i}/tcp/9801/p2p/{stranger}")
+                .parse()
+                .unwrap();
+            address_book.insert_or_update(
+                *peer_id,
+                vec![tcp, quic, pinned, foreign],
+                "neptune-cash/0.0.0".to_string(),
+                "/neptune/-baryon-testnet-mock".to_string(),
+                vec![],
+            );
+        }
+
+        let bootstrap = baryon_bootstrap_addresses(network);
+        let selected = address_book.select_initial_peers(10);
+        assert_eq!(3 * peers.len() + bootstrap.len(), selected.len());
+        for address in &selected {
+            let Some(Protocol::P2p(peer_id)) = address.iter().last() else {
+                panic!("{address} does not end in a peer id");
+            };
+            assert!(
+                peers.contains(&peer_id) || bootstrap.contains(address),
+                "{address}"
+            );
+            assert_ne!(stranger, peer_id, "{address}");
+        }
     }
 
     #[test]

@@ -1,5 +1,7 @@
 // Modified by the Baryon project, 2026: the mutator set after a
-// block takes the network (docs/design/emission.md, 2.3).
+// block takes the network (docs/design/emission.md, 2.3); the peers keep
+// their standings in memory when the arguments say so
+// (`--ephemeral-peer-data`).
 
 use std::env;
 use std::path::Path;
@@ -63,7 +65,9 @@ pub async fn devops_global_state_genesis(cli_args: cli_args::Args) -> GlobalStat
     let data_directory = benchmark_data_directory(cli_args.network).unwrap();
     let genesis = Block::genesis(cli_args.network);
     let premine_receiver = WalletEntropy::devnet_wallet();
-    let peers = Peers::initialize(&data_directory).await.unwrap();
+    let peers = Peers::initialize(&data_directory, cli_args.ephemeral_peer_data)
+        .await
+        .unwrap();
     let gs = GlobalState::try_new(data_directory, genesis, cli_args, Some(premine_receiver))
         .await
         .unwrap();

@@ -1,3 +1,8 @@
+// Modified by the Baryon project, 2026: the wallet commands that work without
+// a running node default to the Baryon test network, as the node does, so
+// that a command without --network never reads the wallet of another
+// network's data directory.
+
 pub(crate) mod quarry;
 
 use clap::Parser;
@@ -48,7 +53,7 @@ pub(crate) enum WalletCommand {
 
         key_type: KeyType,
 
-        #[clap(long, default_value_t)]
+        #[clap(long, default_value_t = Network::BaryonTestnetMock)]
         network: Network,
     },
 
@@ -65,7 +70,7 @@ pub(crate) enum WalletCommand {
 
         key_type: KeyType,
 
-        #[clap(long, default_value_t)]
+        #[clap(long, default_value_t = Network::BaryonTestnetMock)]
         network: Network,
     },
 
@@ -74,7 +79,7 @@ pub(crate) enum WalletCommand {
     /// This command is an alias for `nth-receiving-address 0`. It will be
     /// disabled after mainnet launch.
     PremineReceivingAddress {
-        #[clap(long, default_value_t)]
+        #[clap(long, default_value_t = Network::BaryonTestnetMock)]
         network: Network,
     },
 
@@ -118,25 +123,25 @@ pub(crate) enum WalletCommand {
 
     /// generate a new wallet
     GenerateWallet {
-        #[clap(long, default_value_t)]
+        #[clap(long, default_value_t = Network::BaryonTestnetMock)]
         network: Network,
     },
 
     /// displays path to wallet secrets file
     WhichWallet {
-        #[clap(long, default_value_t)]
+        #[clap(long, default_value_t = Network::BaryonTestnetMock)]
         network: Network,
     },
 
     /// export mnemonic seed phrase
     ExportSeedPhrase {
-        #[clap(long, default_value_t)]
+        #[clap(long, default_value_t = Network::BaryonTestnetMock)]
         network: Network,
     },
 
     /// import mnemonic seed phrase
     ImportSeedPhrase {
-        #[clap(long, default_value_t)]
+        #[clap(long, default_value_t = Network::BaryonTestnetMock)]
         network: Network,
     },
 
@@ -145,7 +150,7 @@ pub(crate) enum WalletCommand {
     ShamirCombine {
         t: usize,
 
-        #[clap(long, default_value_t)]
+        #[clap(long, default_value_t = Network::BaryonTestnetMock)]
         network: Network,
     },
 
@@ -154,7 +159,7 @@ pub(crate) enum WalletCommand {
         t: usize,
         n: usize,
 
-        #[clap(long, default_value_t)]
+        #[clap(long, default_value_t = Network::BaryonTestnetMock)]
         network: Network,
     },
 
@@ -184,7 +189,7 @@ pub(crate) enum WalletCommand {
     IndexOf {
         address: String,
 
-        #[clap(long, default_value_t)]
+        #[clap(long, default_value_t = Network::BaryonTestnetMock)]
         network: Network,
     },
 }

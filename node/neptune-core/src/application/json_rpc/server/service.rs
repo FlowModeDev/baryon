@@ -1,7 +1,10 @@
 // Modified by the Baryon project, 2026: no Tip5 block templates on
 // networks whose proof of work is RandomX; the template's metadata and the
 // block test helpers take the network, whose burn may reduce the guesser's
-// reward (docs/design/emission.md, 2.3).
+// reward (docs/design/emission.md, 2.3); `emissionStatus`, and supply calls
+// that follow the Baryon definitions and fail where a figure is unknown
+// (docs/design/emission.md, 5.4); the fee of `send` is optional
+// (public test network, default fee).
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -130,6 +133,22 @@ impl RpcApi for RpcServer {
 
         Ok(TipHeaderResponse {
             header: state.chain.tip().header().into(),
+        })
+    }
+
+    async fn emission_status_call(
+        &self,
+        _: EmissionStatusRequest,
+    ) -> RpcResult<EmissionStatusResponse> {
+        let network = self.state.cli().network;
+        let state = self.state.lock_guard().await;
+
+        Ok(EmissionStatusResponse {
+            status: neptune_consensus::block::emission::emission_status(
+                network,
+                state.chain.tip().header(),
+            )
+            .map(Into::into),
         })
     }
 
@@ -487,30 +506,36 @@ impl RpcApi for RpcServer {
         &self,
         _request: CirculatingSupplyRequest,
     ) -> RpcResult<CirculatingSupplyResponse> {
+        let state = self.state.lock_guard().await;
+        if !state.chain.is_archival_node() {
+            return Err(RpcError::EmissionFiguresUnknown);
+        }
+        let amount = state
+            .chain
+            .archival_state()
+            .circulating_supply()
+            .await
+            .ok_or(RpcError::EmissionFiguresUnknown)?;
+
         Ok(CirculatingSupplyResponse {
-            amount: self
-                .state
-                .lock_guard()
-                .await
-                .chain
-                .archival_state()
-                .circulating_supply()
-                .await
-                .into(),
+            amount: amount.into(),
         })
     }
 
     async fn max_supply_call(&self, _request: MaxSupplyRequest) -> RpcResult<MaxSupplyResponse> {
+        let state = self.state.lock_guard().await;
+        if !state.chain.is_archival_node() {
+            return Err(RpcError::EmissionFiguresUnknown);
+        }
+        let amount = state
+            .chain
+            .archival_state()
+            .max_supply()
+            .await
+            .ok_or(RpcError::EmissionFiguresUnknown)?;
+
         Ok(MaxSupplyResponse {
-            amount: self
-                .state
-                .lock_guard()
-                .await
-                .chain
-                .archival_state()
-                .max_supply()
-                .await
-                .into(),
+            amount: amount.into(),
         })
     }
 
@@ -518,16 +543,19 @@ impl RpcApi for RpcServer {
         &self,
         _request: BurnedSupplyRequest,
     ) -> RpcResult<BurnedSupplyResponse> {
+        let state = self.state.lock_guard().await;
+        if !state.chain.is_archival_node() {
+            return Err(RpcError::EmissionFiguresUnknown);
+        }
+        let amount = state
+            .chain
+            .archival_state()
+            .burned_supply()
+            .await
+            .ok_or(RpcError::EmissionFiguresUnknown)?;
+
         Ok(BurnedSupplyResponse {
-            amount: self
-                .state
-                .lock_guard()
-                .await
-                .chain
-                .archival_state()
-                .burned_supply()
-                .await
-                .into(),
+            amount: amount.into(),
         })
     }
 
@@ -1361,7 +1389,9 @@ impl RpcApi for RpcServer {
             key: Arc::new(change_key),
             medium: notify_self,
         };
-        let fee: NativeCurrencyAmount = request.fee.into();
+        // Baryon: without a fee, the node uses its default fee on the Baryon
+        // networks (public test network, default fee).
+        let fee: Option<NativeCurrencyAmount> = request.fee.map(NativeCurrencyAmount::from);
         let transparent = false;
         let now = self.now();
 
@@ -2027,7 +2057,7 @@ pub mod tests {
             .send(
                 vec![OutputFormat::AddressAndAmount(rpc_address, mock_amount)],
                 Default::default(),
-                mock_amount,
+                Some(mock_amount),
                 network.launch_date() + Timestamp::months(3),
                 true,
             )
@@ -2435,7 +2465,7 @@ pub mod tests {
             .send(
                 vec![OutputFormat::AddressAndAmount(rpc_address, mock_amount)],
                 Default::default(),
-                mock_amount,
+                Some(mock_amount),
                 mock_now,
                 accept_lustrations,
             )
@@ -2974,7 +3004,7 @@ pub mod tests {
             let resp = rpc_server
                 .send(
                     send_amt.into(),
-                    fee.into(),
+                    Some(fee.into()),
                     recipient.to_bech32m(network).unwrap(),
                     None,
                     None,
@@ -3000,6 +3030,47 @@ pub mod tests {
 
             // Do not check if tx is in mempool since no main loop / real node
             // is running in this test.
+        }
+
+        /// Baryon (public test network, default fee): a request without a fee
+        /// is refused on an upstream network, which has no default fee.
+        #[traced_test]
+        #[apply(shared_tokio_runtime)]
+        async fn send_without_a_fee_is_refused_off_the_baryon_networks() {
+            let network = Network::Testnet(42);
+            let cli = cli_args::Args {
+                network,
+                rpc_modules: vec![Namespace::Personal, Namespace::Mempool],
+                unsafe_rpc: true,
+                tx_proving_capability: Some(TxProvingCapability::ProofCollection),
+                ..Default::default()
+            };
+            let rpc_server =
+                test_rpc_server_with_cli_args_and_wallet(cli, WalletEntropy::devnet_wallet()).await;
+            let recipient = GenerationReceivingAddress::derive_from_seed(Digest::default());
+            let accept_lustrations = false;
+
+            let resp = rpc_server
+                .send(
+                    NativeCurrencyAmount::coins(2).into(),
+                    None,
+                    recipient.to_bech32m(network).unwrap(),
+                    None,
+                    None,
+                    Some("on-chain".to_string()),
+                    Some("on-chain".to_string()),
+                    None,
+                    accept_lustrations,
+                )
+                .await;
+
+            let Err(RpcError::SendError(message)) = resp else {
+                panic!("a request without a fee must be refused on {network}");
+            };
+            assert_eq!(
+                crate::api::tx_initiation::error::CreateTxError::FeeRequired.to_string(),
+                message
+            );
         }
     }
 
@@ -3351,7 +3422,7 @@ pub mod tests {
                             send_amount,
                         )],
                         Default::default(),
-                        fee_per_tx,
+                        Some(fee_per_tx),
                         previous_block.header().timestamp + Timestamp::months(7),
                         accept_lustrations,
                     )
@@ -3368,6 +3439,199 @@ pub mod tests {
             }
 
             (rpc_server, to_address)
+        }
+    }
+
+    /// Baryon (docs/design/emission.md, 5.4): the emission status and the
+    /// supply calls over JSON-RPC.
+    mod emission {
+        use neptune_consensus::block::emission;
+        use neptune_consensus::block::emission::BARYON_EMISSION_CAP_NAU;
+        use neptune_rpc_api::model::message::EmissionStatusResponse;
+
+        use super::*;
+
+        const NETWORK: Network = Network::BaryonTestnetMock;
+
+        async fn baryon_rpc_server() -> RpcServer {
+            test_rpc_server_with_cli_args(cli_args::Args::default_with_network(NETWORK)).await
+        }
+
+        fn burning_block(parent: &Block) -> Block {
+            invalid_empty_block_with_announcements(
+                parent,
+                NETWORK,
+                vec![Announcement::new(vec![bfe!(1); 2_000])],
+            )
+        }
+
+        /// A block's burn, claim and locked estimate, recomputed here from
+        /// its public fields.
+        fn figures(block: &Block) -> (i128, i128, i128) {
+            let kernel = &block.body().transaction_kernel;
+            let burn = emission::block_burn(kernel).unwrap().to_nau();
+            let fee = kernel.fee.to_nau();
+            let claim = kernel.coinbase.map_or(0, |coinbase| coinbase.to_nau());
+            let locked = (fee - burn) / 2 + (claim - fee).max(0) / 2;
+            (burn, claim, locked)
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn emission_status_is_in_the_default_namespaces() {
+            let rpc_server = baryon_rpc_server().await;
+            assert!(rpc_server
+                .enabled_namespaces()
+                .await
+                .contains(&Namespace::Chain));
+
+            let status = rpc_server.emission_status().await.unwrap().status.unwrap();
+            assert_eq!(BlockHeight::genesis(), status.height);
+            assert!(NativeCurrencyAmount::from(status.emission_pool).is_zero());
+            assert!(NativeCurrencyAmount::from(status.net_issued).is_zero());
+            assert_eq!(
+                NativeCurrencyAmount::coins(128),
+                status.next_max_coinbase.into()
+            );
+            assert_eq!(
+                NativeCurrencyAmount::from_nau(BARYON_EMISSION_CAP_NAU),
+                status.emission_cap.into()
+            );
+            assert_eq!(
+                Some(BlockHeight::from(160_815_u64)),
+                status.next_subsidy_change_height
+            );
+            assert!(status.proofs_mocked);
+            assert_eq!(1024, status.burn_free_words);
+            assert_eq!(262_144, status.pool_release_divisor);
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn emission_status_is_none_off_the_baryon_networks() {
+            let rpc_server = test_rpc_server().await;
+            assert!(rpc_server.emission_status().await.unwrap().status.is_none());
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn supply_methods_follow_the_emission_definitions_on_baryon() {
+            let mut rpc_server = baryon_rpc_server().await;
+            let cap = NativeCurrencyAmount::from_nau(BARYON_EMISSION_CAP_NAU);
+            let amount = |nau: i128| NativeCurrencyAmount::from_nau(nau);
+
+            assert!(
+                NativeCurrencyAmount::from(rpc_server.burned_supply().await.unwrap().amount)
+                    .is_zero()
+            );
+            assert_eq!(cap, rpc_server.max_supply().await.unwrap().amount.into());
+            assert!(NativeCurrencyAmount::from(
+                rpc_server.circulating_supply().await.unwrap().amount
+            )
+            .is_zero());
+
+            // Blocks that burn and claim nothing, then blocks that claim.
+            let mut parent = Block::genesis(NETWORK);
+            let (mut burned, mut claimed, mut locked) = (0_i128, 0_i128, 0_i128);
+            for step in 0..4 {
+                let block = if step < 2 {
+                    burning_block(&parent)
+                } else {
+                    fake_valid_deterministic_successor(&parent, NETWORK).await
+                };
+                rpc_server.state.set_new_tip(block.clone()).await.unwrap();
+                let (burn, claim, block_locked) = figures(&block);
+                burned += burn;
+                claimed += claim;
+                locked += block_locked;
+
+                assert_eq!(
+                    amount(burned),
+                    rpc_server.burned_supply().await.unwrap().amount.into(),
+                    "step {step}"
+                );
+                assert_eq!(cap, rpc_server.max_supply().await.unwrap().amount.into());
+
+                let status = rpc_server.emission_status().await.unwrap().status.unwrap();
+                let net_issued = NativeCurrencyAmount::from(status.net_issued).to_nau();
+                assert_eq!(claimed, net_issued + burned, "step {step}");
+                assert_eq!(
+                    amount((net_issued - locked).max(0)),
+                    rpc_server.circulating_supply().await.unwrap().amount.into(),
+                    "step {step}"
+                );
+                parent = block;
+            }
+            assert!(burned > 0);
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn an_unknown_supply_figure_is_an_error_not_zero() {
+            let mut rpc_server = baryon_rpc_server().await;
+            let block1 = burning_block(&Block::genesis(NETWORK));
+            rpc_server.state.set_new_tip(block1.clone()).await.unwrap();
+            rpc_server
+                .state
+                .lock_guard_mut()
+                .await
+                .chain
+                .archival_state_mut()
+                .block_index_db
+                .delete(neptune_archive::block_index::BlockIndexKey::EmissionTotals(
+                    block1.hash(),
+                ))
+                .await;
+
+            assert_eq!(
+                Err(RpcError::EmissionFiguresUnknown),
+                rpc_server
+                    .burned_supply()
+                    .await
+                    .map(|response| response.amount)
+            );
+            assert_eq!(
+                Err(RpcError::EmissionFiguresUnknown),
+                rpc_server
+                    .circulating_supply()
+                    .await
+                    .map(|response| response.amount)
+            );
+            assert!(rpc_server.max_supply().await.is_ok());
+        }
+
+        /// No key of the emission status names a market figure, whatever its
+        /// case or underscores.
+        #[test]
+        fn emission_status_keys_name_mechanisms_only() {
+            let status =
+                emission::emission_status(NETWORK, Block::genesis(NETWORK).header()).unwrap();
+            let response = EmissionStatusResponse {
+                status: Some(status.into()),
+            };
+            let value = serde_json::to_value(response).unwrap();
+            let serde_json::Value::Object(outer) = value else {
+                panic!("an object");
+            };
+            let serde_json::Value::Object(fields) = &outer["status"] else {
+                panic!("an object");
+            };
+            assert_eq!(15, fields.len());
+            for key in outer.keys().chain(fields.keys()) {
+                let plain = key.to_lowercase().replace('_', "");
+                for banned in [
+                    "circulatingsupply",
+                    "totalsupply",
+                    "maxsupply",
+                    "supply",
+                    "price",
+                    "market",
+                    "volume",
+                    "fiat",
+                    "usd",
+                    "halving",
+                    "countdown",
+                    "remaining",
+                ] {
+                    assert!(!plain.contains(banned), "{key} contains {banned}");
+                }
+            }
         }
     }
 }

@@ -1,4 +1,5 @@
-# Modified by the Baryon project, 2026: homepage and repository point at Baryon.
+# Modified by the Baryon project, 2026: homepage and repository point at
+# Baryon; the feature rehearsal-genesis.
 
 [package]
 name = "neptune-cash"
@@ -92,6 +93,13 @@ mock-rpc = [
 
 # defines and implements TritonProgramSpecification for various programs
 spec = ["neptune-consensus/spec"]
+
+# Baryon: a rehearsal build of the test network's launch; see the feature of
+# the same name in neptune-primitives. Never in a release; off by default.
+rehearsal-genesis = [
+    "neptune-consensus/rehearsal-genesis",
+    "neptune-primitives/rehearsal-genesis",
+]
 
 [dependencies]
 

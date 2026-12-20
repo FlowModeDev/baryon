@@ -1,3 +1,8 @@
+// Modified by the Baryon project, 2026: on the Baryon networks the extra data
+// of a handshake ends in the node's chain tag, and a handshake whose chain tag
+// differs from the local one, or that carries none, is refused
+// (docs/design/test-network.md).
+
 use std::fmt::Display;
 use std::ops::Deref;
 use std::time::Duration;
@@ -7,6 +12,7 @@ use arraystring::ArrayString;
 use arraystring::typenum::U30;
 use arraystring::typenum::U255;
 use neptune_consensus::block::block_header::BlockHeader;
+use neptune_consensus::block::chain_tag::CHAIN_TAG_LEN;
 use neptune_primitives::network::Network;
 use serde::Deserialize;
 use serde::Serialize;
@@ -107,6 +113,10 @@ const AMS_WORK_POSITION: usize = 1;
 const NO_AMS: char = '0';
 const AMS_WORK_BASE: u8 = b'1';
 
+/// Baryon: the character that precedes the chain tag at the end of the extra
+/// data (docs/design/test-network.md).
+const CHAIN_TAG_SEPARATOR: char = '/';
+
 /// Datastruct defining the handshake peers exchange when establishing a new
 /// connection.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -150,6 +160,10 @@ pub enum HandshakeValidationError {
         local: SystemTime,
         remote: SystemTime,
     },
+
+    /// Baryon: on the Baryon networks only.
+    #[error("the remote's chain tag differs from the local one, or is missing")]
+    ChainTagMismatch,
 }
 
 impl HandshakeData {
@@ -168,6 +182,48 @@ impl HandshakeData {
             None => NO_AMS,
         };
         ExtraDataString::from_chars([tx_relay_flag, ams_flag])
+    }
+
+    /// Baryon: [`Self::extra_data`], followed by a separator and the chain
+    /// tag if there is one (docs/design/test-network.md). The tag comes after
+    /// the flags, so that the flags keep their positions.
+    pub fn extra_data_with_chain_tag(
+        relay_transactions: bool,
+        archival_mutator_set_work: Option<u8>,
+        chain_tag: Option<&str>,
+    ) -> ExtraDataString {
+        let flags = Self::extra_data(relay_transactions, archival_mutator_set_work);
+        match chain_tag {
+            Some(tag) => ExtraDataString::from_chars(
+                flags
+                    .chars()
+                    .chain([CHAIN_TAG_SEPARATOR])
+                    .chain(tag.chars()),
+            ),
+            None => flags,
+        }
+    }
+
+    /// Baryon: the chain tag at the end of the extra data, if it ends in a
+    /// separator and a tag of the right form. A filter for honest stale
+    /// nodes, not a security control: a peer states its own tag.
+    pub fn chain_tag(&self) -> Option<&str> {
+        let (_, tag) = self.extra_data.rsplit_once(CHAIN_TAG_SEPARATOR)?;
+        let well_formed =
+            tag.len() == CHAIN_TAG_LEN && tag.bytes().all(|byte| byte.is_ascii_hexdigit());
+
+        well_formed.then_some(tag)
+    }
+
+    /// Baryon: whether `remote` carries a well-formed chain tag and it is
+    /// this handshake's. False if either lacks a tag, so that a local
+    /// handshake built without one refuses every peer rather than accepting
+    /// those without one (docs/design/test-network.md).
+    pub fn chain_tag_matches(&self, remote: &HandshakeData) -> bool {
+        matches!(
+            (self.chain_tag(), remote.chain_tag()),
+            (Some(own), Some(theirs)) if own == theirs
+        )
     }
 
     /// Whether the peer accepts transactions and their announcements. It
@@ -201,6 +257,15 @@ impl HandshakeData {
                 local: local_handshake.network,
                 remote: remote_handshake.network,
             });
+        }
+
+        // Baryon: the chain tag, on the Baryon networks only. A remote whose
+        // tag differs from the local one, or that carries none, is refused
+        // (docs/design/test-network.md).
+        if local_handshake.network.is_baryon_family()
+            && !local_handshake.chain_tag_matches(remote_handshake)
+        {
+            return Err(HandshakeValidationError::ChainTagMismatch);
         }
 
         // Versions
@@ -443,6 +508,161 @@ mod tests {
         assert_eq!(None, handshake.archival_mutator_set_work());
     }
 
+    /// A deterministic handshake to vary in the tests below.
+    fn sample_handshake(network: Network) -> HandshakeData {
+        use proptest::strategy::Strategy;
+        use proptest::strategy::ValueTree;
+        use proptest::test_runner::TestRunner;
+
+        let mut runner = TestRunner::deterministic();
+        let mut handshake = HandshakeData::arbitrary()
+            .new_tree(&mut runner)
+            .unwrap()
+            .current();
+        handshake.network = network;
+
+        handshake
+    }
+
+    /// The same handshake from another node.
+    fn from_another_node(handshake: HandshakeData) -> HandshakeData {
+        HandshakeData {
+            instance_id: handshake.instance_id.wrapping_add(1),
+            ..handshake
+        }
+    }
+
+    const TAG: &str = "0123456789abcdef";
+    const OTHER_TAG: &str = "0123456789abcdee";
+
+    /// Baryon: the chain tag goes after the flags, which keep their
+    /// positions and values.
+    #[test]
+    fn flags_round_trip_with_a_chain_tag() {
+        let mut handshake = sample_handshake(Network::BaryonTestnetMock);
+        for relays in [false, true] {
+            for work in [None, Some(0), Some(26), Some(63)] {
+                handshake.extra_data =
+                    HandshakeData::extra_data_with_chain_tag(relays, work, Some(TAG));
+                assert_eq!(relays, handshake.relays_transactions());
+                assert_eq!(work, handshake.archival_mutator_set_work());
+                assert_eq!(Some(TAG), handshake.chain_tag());
+
+                handshake.extra_data = HandshakeData::extra_data_with_chain_tag(relays, work, None);
+                assert_eq!(
+                    HandshakeData::extra_data(relays, work),
+                    handshake.extra_data
+                );
+                assert_eq!(None, handshake.chain_tag());
+            }
+        }
+    }
+
+    /// Baryon: the chain tag follows the two flags of upstream's extra data.
+    /// If upstream adds a flag, a Baryon node would read the separator as
+    /// that flag: this test fails so that the layout is reviewed before such
+    /// a change is merged.
+    #[test]
+    fn upstream_extra_data_holds_two_flags() {
+        for relays in [false, true] {
+            for work in [None, Some(0), Some(63)] {
+                assert_eq!(2, HandshakeData::extra_data(relays, work).chars().count());
+            }
+        }
+    }
+
+    #[test]
+    fn chain_tag_must_be_well_formed() {
+        let mut handshake = sample_handshake(Network::BaryonTestnetMock);
+        for extra_data in [
+            "",
+            "10",
+            "10/",
+            "10/0123456789abcde",
+            "10/0123456789abcdef0",
+            "10/0123456789abcdeg",
+            "10/0123456789abcdef/",
+        ] {
+            handshake.extra_data = ExtraDataString::from_chars(extra_data.chars());
+            assert_eq!(None, handshake.chain_tag(), "{extra_data:?}");
+        }
+        handshake.extra_data = ExtraDataString::from_chars("10/x/0123456789abcdef".chars());
+        assert_eq!(Some(TAG), handshake.chain_tag());
+    }
+
+    /// Baryon: a Baryon node refuses a peer whose chain tag differs from its
+    /// own or that carries none.
+    #[test]
+    fn baryon_peers_must_carry_the_same_chain_tag() {
+        for network in [Network::Baryon, Network::BaryonTestnetMock] {
+            let mut local = sample_handshake(network);
+            local.extra_data = HandshakeData::extra_data_with_chain_tag(true, None, Some(TAG));
+            let mut remote = from_another_node(local);
+            assert_eq!(Ok(()), HandshakeData::validate(&local, &remote));
+
+            for extra_data in [
+                HandshakeData::extra_data_with_chain_tag(true, None, Some(OTHER_TAG)),
+                HandshakeData::extra_data(true, None),
+                ExtraDataString::default(),
+            ] {
+                remote.extra_data = extra_data;
+                assert_eq!(
+                    Err(HandshakeValidationError::ChainTagMismatch),
+                    HandshakeData::validate(&local, &remote),
+                    "{network} {extra_data}"
+                );
+            }
+
+            // A local handshake without a tag refuses every peer, also one
+            // without a tag.
+            for local_extra_data in [
+                HandshakeData::extra_data(true, None),
+                ExtraDataString::default(),
+            ] {
+                local.extra_data = local_extra_data;
+                for remote_extra_data in [
+                    HandshakeData::extra_data_with_chain_tag(true, None, Some(TAG)),
+                    HandshakeData::extra_data(true, None),
+                    ExtraDataString::default(),
+                ] {
+                    remote.extra_data = remote_extra_data;
+                    assert_eq!(
+                        Err(HandshakeValidationError::ChainTagMismatch),
+                        HandshakeData::validate(&local, &remote),
+                        "{network} {local_extra_data} {remote_extra_data}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Baryon: upstream's networks ignore whatever follows the flags.
+    #[test]
+    fn upstream_peers_are_not_judged_by_chain_tag() {
+        for network in [
+            Network::Main,
+            Network::TestnetMock,
+            Network::RegTest,
+            Network::Testnet(0),
+        ] {
+            let mut local = sample_handshake(network);
+            local.extra_data = HandshakeData::extra_data_with_chain_tag(true, None, Some(TAG));
+            let mut remote = from_another_node(local);
+            for extra_data in [
+                HandshakeData::extra_data_with_chain_tag(true, None, Some(OTHER_TAG)),
+                HandshakeData::extra_data(true, None),
+                ExtraDataString::default(),
+            ] {
+                remote.extra_data = extra_data;
+                assert_eq!(
+                    Ok(()),
+                    HandshakeData::validate(&local, &remote),
+                    "{network} {extra_data}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn v0_16_0_and_0_17_0_are_incompatible() {
         assert!(!VersionString::versions_are_compatible(
@@ -488,8 +708,15 @@ mod tests {
 
     #[proptest(cases = 5)]
     fn handshake_with_self_fails_because_of_instance_id(
-        #[strategy(HandshakeData::arbitrary())] handshake_data: HandshakeData,
+        #[strategy(HandshakeData::arbitrary())] mut handshake_data: HandshakeData,
     ) {
+        // Baryon: a node on a Baryon network sends its chain tag, without
+        // which its peers refuse it.
+        if handshake_data.network.is_baryon_family() {
+            handshake_data.extra_data =
+                HandshakeData::extra_data_with_chain_tag(true, None, Some(TAG));
+        }
+
         let handshake_failure =
             HandshakeData::validate(&handshake_data, &handshake_data).unwrap_err();
         prop_assert_eq!(handshake_failure, HandshakeValidationError::SelfConnect,);

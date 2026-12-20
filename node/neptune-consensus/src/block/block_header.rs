@@ -1,5 +1,11 @@
 // Modified by the Baryon project, 2026: on networks whose proof
-// of work is RandomX, `validate_against_parent` checks the RandomX rule.
+// of work is RandomX, `validate_against_parent` checks the RandomX rule;
+// `validate_against_parent` takes the expected difficulty from
+// `difficulty_rule`, which rule 0.e and the guesser share, and on the Baryon
+// networks it refuses a header dated less than the minimum block time after
+// its parent, and `validate_against_parent_at` also one dated too far into
+// the future; the genesis header of the Baryon test network commits to its
+// rules in the proof-of-work root (docs/design/test-network.md).
 
 use std::fmt::Display;
 
@@ -29,6 +35,8 @@ use tasm_lib::twenty_first::tip5::digest::Digest;
 use super::Block;
 use super::BlockField;
 use crate::block::block_kernel::BlockKernelField;
+use crate::block::chain_tag;
+use crate::block::difficulty_rule;
 use crate::block::guesser_receiver_data::GuesserReceiverData;
 use crate::block::pow::Pow;
 use crate::block::pow::PowMastPaths;
@@ -94,7 +102,24 @@ impl Display for BlockHeader {
 }
 
 impl BlockHeader {
+    /// The header of the network's genesis block.
+    ///
+    /// Baryon: on a network whose genesis block commits to its rules (the
+    /// Baryon test network), the proof-of-work root holds that commitment in
+    /// place of upstream's legacy mutator set hash
+    /// (docs/design/test-network.md). The genesis block carries no work, so
+    /// nothing else reads the field.
     pub fn genesis(network: Network) -> Self {
+        let mut header = Self::upstream_genesis(network);
+        if let Some(commitment) = chain_tag::genesis_rules_commitment(network) {
+            header.pow.root = commitment;
+        }
+
+        header
+    }
+
+    /// Upstream's genesis header for the network.
+    fn upstream_genesis(network: Network) -> Self {
         Self {
             version: BFieldElement::zero(),
             height: BFieldElement::zero().into(),
@@ -268,6 +293,13 @@ pub enum BlockHeaderValidationError {
     CumulativeProofOfWork,
     #[error("block must have sufficient proof of work")]
     ProofOfWork,
+    /// Baryon: checked on the Baryon networks only.
+    #[error("block must be dated at least the minimum block time after its predecessor")]
+    MinimumBlockTime,
+    /// Baryon: checked on the Baryon networks only, by
+    /// [`BlockHeaderWithBlockHashWitness::validate_against_parent_at`].
+    #[error("block must not be dated too far into the future")]
+    FutureDating,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -329,6 +361,11 @@ impl BlockHeaderWithBlockHashWitness {
     ///
     /// `parent` must be the header of the block that `prev_block_digest`
     /// refers to; this is not checked here.
+    ///
+    /// Baryon: on the Baryon networks, a header dated less than the minimum
+    /// block time after its parent is refused, as rule 0.d refuses its block.
+    /// Upstream's networks leave that to the validation of the whole block.
+    /// The check against the clock is in [`Self::validate_against_parent_at`].
     pub fn validate_against_parent(
         &self,
         parent: &BlockHeader,
@@ -341,16 +378,26 @@ impl BlockHeaderWithBlockHashWitness {
 
         let difficulty_is_reset =
             Block::should_reset_difficulty(network, header.timestamp, parent.timestamp);
-        let expected_difficulty = if difficulty_is_reset {
-            network.genesis_difficulty()
-        } else {
-            difficulty_control(
+
+        // Baryon: the expected difficulty comes from `difficulty_rule`, which
+        // rule 0.e and the guesser share (docs/design/test-network.md).
+        let difficulty_parameters = difficulty_rule::DifficultyParameters::of(network);
+        let expected_difficulty = match difficulty_parameters.expected_difficulty(
+            header.timestamp,
+            parent.timestamp,
+            parent.difficulty,
+            parent.height,
+        ) {
+            Some(difficulty) => difficulty,
+            None if network.is_baryon_family() => {
+                return Err(BlockHeaderValidationError::MinimumBlockTime);
+            }
+            None => difficulty_parameters.difficulty_ignoring_order(
                 header.timestamp,
                 parent.timestamp,
                 parent.difficulty,
-                network.target_block_interval(),
                 parent.height,
-            )
+            ),
         };
         if header.difficulty != expected_difficulty {
             return Err(BlockHeaderValidationError::Difficulty);
@@ -402,6 +449,23 @@ impl BlockHeaderWithBlockHashWitness {
         }
 
         Ok(())
+    }
+
+    /// Baryon: [`Self::validate_against_parent`], and on the Baryon networks
+    /// also the limit on dating into the future that rule 0.g sets for the
+    /// whole block, against `now` (docs/design/test-network.md). On
+    /// upstream's networks the same as [`Self::validate_against_parent`].
+    pub fn validate_against_parent_at(
+        &self,
+        parent: &BlockHeader,
+        network: Network,
+        now: Timestamp,
+    ) -> Result<(), BlockHeaderValidationError> {
+        if network.is_baryon_family() && self.header.timestamp >= now + super::FUTUREDATING_LIMIT {
+            return Err(BlockHeaderValidationError::FutureDating);
+        }
+
+        self.validate_against_parent(parent, network)
     }
 
     /// The block header.

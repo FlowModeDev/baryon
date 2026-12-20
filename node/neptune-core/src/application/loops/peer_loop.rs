@@ -10,7 +10,15 @@
 // (docs/design/randomx.md, section 8 and D12). On the Baryon networks a
 // transaction or a link whose fee does not pay its burn is not relayed, and a
 // block proposal's notification carries the guesser's reward, the fee minus the
-// burn (docs/design/emission.md, 2.3 and 2.4).
+// burn (docs/design/emission.md, 2.3 and 2.4); the Baryon networks have no
+// lustration, so a transaction or a link from a peer is judged there without a
+// lustration status (docs/design/emission.md, 5.3);
+// it carries upstream neptune-core's security fix 6e5e4649 of 2026-12-09,
+// which sanctions an invalid successor in fork reconciliation as an invalid
+// block, merged by hand next to the Baryon parent check; a block notification
+// and a block extending the champion have their header checked against the
+// clock as well, which on the Baryon networks refuses one dated too far into
+// the future (docs/design/test-network.md).
 
 pub(crate) mod channel;
 
@@ -559,7 +567,7 @@ impl PeerLoopHandler {
         if extends_champion
             && !work_is_checked_in_order
             && BlockHeaderWithBlockHashWitness::new(*block.header(), block.as_ref().into())
-                .validate_against_parent(&champion_header, network)
+                .validate_against_parent_at(&champion_header, network, self.now())
                 .is_err()
         {
             self.punish(NegativePeerSanction::InvalidBlock((height, digest)))
@@ -1069,9 +1077,7 @@ impl PeerLoopHandler {
         }
 
         // Does the received block match the fork reconciliation list?
-        let received_block_matches_fork_reconciliation_list = if let Some(successor) =
-            peer_state.fork_reconciliation_blocks.last()
-        {
+        if let Some(successor) = peer_state.fork_reconciliation_blocks.last() {
             let network = self.global_state_lock.cli().network;
 
             // Baryon: where checking work costs a RandomX cache for the
@@ -1111,15 +1117,17 @@ impl PeerLoopHandler {
                 .is_valid(received_block.as_ref(), self.now(), network)
                 .await;
             if !valid {
+                let (height, hash) = (successor.header().height, successor.hash());
                 warn!(
                         "Fork reconciliation failed after receiving {} blocks: successor of received block is invalid",
                         peer_state.fork_reconciliation_blocks.len() + 1
                     );
+                self.punish(NegativePeerSanction::InvalidBlock((height, hash)))
+                    .await?;
+                peer_state.fork_reconciliation_blocks.clear();
+                return Ok(None);
             }
-            valid
-        } else {
-            true
-        };
+        }
 
         // Are we running out of RAM?
         let too_many_blocks = peer_state.fork_reconciliation_blocks.len() + 1
@@ -1131,8 +1139,8 @@ impl PeerLoopHandler {
             );
         }
 
-        // Block mismatch or too many blocks: abort!
-        if !received_block_matches_fork_reconciliation_list || too_many_blocks {
+        // Too many blocks: abort!
+        if too_many_blocks {
             self.punish(NegativePeerSanction::ForkResolutionError((
                 received_block.header().height,
                 peer_state.fork_reconciliation_blocks.len() as u16,
@@ -1777,9 +1785,11 @@ impl PeerLoopHandler {
                         };
                         let verified = match parent {
                             Some(parent) => {
-                                if let Err(error) =
-                                    with_witness.validate_against_parent(&parent, network)
-                                {
+                                if let Err(error) = with_witness.validate_against_parent_at(
+                                    &parent,
+                                    network,
+                                    self.now(),
+                                ) {
                                     warn!(
                                         "Block notification from {} is invalid: {error}",
                                         self.peer_id
@@ -2679,8 +2689,8 @@ impl PeerLoopHandler {
                         transaction.proof.proof_quality()?,
                         transaction.kernel.mutator_set_hash,
                     );
-                let lustration_status = if current_block_height
-                    > ConsensusRuleSet::first_lustration_block(network)
+                let lustration_status = if ConsensusRuleSet::first_lustration_block(network)
+                    .is_some_and(|first| current_block_height > first)
                 {
                     Some(
                         self.global_state_lock
@@ -2908,8 +2918,8 @@ impl PeerLoopHandler {
                     return Ok(KEEP_CONNECTION_ALIVE);
                 }
 
-                let lustration_status = if current_block_height
-                    > ConsensusRuleSet::first_lustration_block(network)
+                let lustration_status = if ConsensusRuleSet::first_lustration_block(network)
+                    .is_some_and(|first| current_block_height > first)
                 {
                     Some(
                         self.global_state_lock
@@ -6663,6 +6673,91 @@ mod tests {
                 NegativePeerSanction::InvalidBlock((
                     no_pow_successor.header().height,
                     no_pow_successor.hash()
+                )),
+                latest_sanction.latest_punishment.unwrap().0
+            );
+
+            Ok(())
+        }
+
+        #[traced_test]
+        #[apply(shared_tokio_runtime)]
+        async fn invalid_successor_with_proof_of_work_is_sanctioned_as_invalid_block() -> Result<()>
+        {
+            let network = Network::Testnet(42);
+            let (
+                _peer_broadcast_tx,
+                from_main_rx_clone,
+                to_main_tx,
+                mut to_main_rx1,
+                _,
+                _,
+                mut state_lock,
+                hsd,
+            ) = get_test_genesis_setup(0, cli_args::Args::default_with_network(network)).await?;
+            let peer_socket_address: SocketAddr = get_dummy_socket_address(0);
+            let genesis_block: Block = state_lock
+                .lock_guard()
+                .await
+                .chain
+                .archival_state()
+                .get_tip()
+                .await;
+            let [block_1, block_2, block_3, block_4] = fake_valid_sequence_of_blocks_for_tests(
+                &genesis_block,
+                Timestamp::hours(1),
+                StdRng::seed_from_u64(5550001).random(),
+                network,
+            )
+            .await;
+            state_lock.set_new_tip(block_1.clone()).await?;
+            state_lock.set_new_tip(block_2.clone()).await?;
+
+            let mut invalid_successor = block_4.clone();
+            invalid_successor.set_difficulty_related_fields(
+                block_4.header().timestamp,
+                block_4.header().difficulty,
+                Some(block_4.header().cumulative_proof_of_work + block_4.header().difficulty),
+            );
+            invalid_successor.satisfy_pow(
+                block_3.header().difficulty,
+                ConsensusRuleSet::infer_from(network, block_4.header().height),
+            );
+            assert!(invalid_successor.has_proof_of_work(network, block_3.header()));
+
+            let mock = Mock::new(vec![
+                Action::Read(PeerMessage::Block(Box::new(
+                    invalid_successor.clone().try_into().unwrap(),
+                ))),
+                Action::Write(PeerMessage::BlockRequestByHash(block_3.hash())),
+                Action::Read(PeerMessage::Block(Box::new(
+                    block_3.clone().try_into().unwrap(),
+                ))),
+                Action::Read(PeerMessage::Bye),
+            ]);
+            let mut peer_loop_handler = PeerLoopHandler::with_mocked_time(
+                to_main_tx.clone(),
+                state_lock.clone(),
+                pseudorandom_peer_id(&peer_socket_address),
+                socketaddr_to_multiaddr(peer_socket_address),
+                hsd,
+                false,
+                block_4.header().timestamp,
+            );
+            peer_loop_handler
+                .run_wrapper(mock, from_main_rx_clone)
+                .await?;
+
+            assert_eq!(Err(TryRecvError::Empty), to_main_rx1.try_recv());
+            let latest_sanction = state_lock
+                .peers()
+                .stored_standing(peer_socket_address.ip())
+                .await
+                .unwrap();
+            assert_eq!(
+                NegativePeerSanction::InvalidBlock((
+                    invalid_successor.header().height,
+                    invalid_successor.hash()
                 )),
                 latest_sanction.latest_punishment.unwrap().0
             );

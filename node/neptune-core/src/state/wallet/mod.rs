@@ -1,6 +1,7 @@
 // Modified by the Baryon project, 2026: the mutator set after a
 // block takes the network, whose burn may reduce the guesser's reward
-// (docs/design/emission.md, 2.3).
+// (docs/design/emission.md, 2.3); a test gives `send` its fee, which is now
+// optional (public test network, default fee).
 
 pub mod input_candidate;
 pub(crate) mod migrate_db;
@@ -193,7 +194,13 @@ mod tests {
             let tx_from_address = state
                 .api_mut()
                 .tx_sender_mut()
-                .send(to_third_party, ChangePolicy::Burn, fee, timestamp, true)
+                .send(
+                    to_third_party,
+                    ChangePolicy::Burn,
+                    Some(fee),
+                    timestamp,
+                    true,
+                )
                 .await
                 .unwrap();
 

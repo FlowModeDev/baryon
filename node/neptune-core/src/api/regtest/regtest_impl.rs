@@ -1,5 +1,6 @@
 // Modified by the Baryon project, 2026: no blocks without work on
-// networks whose proof of work is RandomX.
+// networks whose proof of work is RandomX; the merge limit comes from
+// `Args::compose_mergers`.
 
 use neptune_consensus::block::Block;
 use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
@@ -156,7 +157,7 @@ impl RegTestPrivate {
                 consensus_rule_set,
                 network,
                 max_kernel_len,
-                Some(gsl.cli().max_num_compose_mergers.get()),
+                Some(gsl.cli().compose_mergers()),
                 gsl.cli().min_fee_per_swbf_leaf,
             )
         } else {

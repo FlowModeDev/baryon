@@ -1,3 +1,11 @@
+// Modified by the Baryon project, 2026: `send` and `send-to-many` take an
+// optional `--fee`, and `send` takes its receiver tag and notification media
+// as options with defaults, so that `send <address> <amount>` pays the node's
+// default fee; the help of `send-transparent` says that its fee stays required
+// (public test network, default fee); the help of `--accept-lustrations` says
+// that it has no effect on the Baryon networks, which have no lustration
+// (docs/design/emission.md, 5.3).
+
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -19,16 +27,28 @@ pub(crate) enum PaymentCommand {
         #[clap(value_parser = NativeCurrencyAmount::coins_from_str)]
         amount: NativeCurrencyAmount,
 
-        /// transaction fee
-        #[clap(value_parser = NativeCurrencyAmount::coins_from_str)]
-        fee: NativeCurrencyAmount,
+        /// transaction fee. If omitted, on the Baryon networks the node pays
+        /// the least fee that covers the burn of the payment's weight; other
+        /// networks require a fee
+        #[clap(long, value_parser = NativeCurrencyAmount::coins_from_str)]
+        fee: Option<NativeCurrencyAmount>,
 
+        /// accept lustrations, which reveal the UTXOs of the inputs publicly.
+        /// No effect on the Baryon networks, which have no lustration
         #[clap(long, default_value = "false")]
         accept_lustrations: bool,
 
-        /// local tag for identifying a receiver
-        receiver_tag: String,
+        /// local tag for identifying a receiver: the folder for the files of
+        /// off-chain notifications to the recipient (default: anonymous)
+        #[clap(long)]
+        receiver_tag: Option<String>,
+
+        /// how this wallet is notified of its change
+        #[clap(long, value_enum, default_value_t = UtxoNotificationMedium::OnChain)]
         notify_self: UtxoNotificationMedium,
+
+        /// how the recipient is notified of the payment
+        #[clap(long, value_enum, default_value_t = UtxoNotificationMedium::OnChain)]
         notify_other: UtxoNotificationMedium,
     },
 
@@ -39,8 +59,13 @@ pub(crate) enum PaymentCommand {
         /// format: address:amount address:amount ...
         #[clap(value_parser, num_args = 0.., value_delimiter = ' ')]
         outputs: Vec<Beneficiary>,
+        /// transaction fee. If omitted, on the Baryon networks the node pays
+        /// the least fee that covers the burn of the payment's weight; other
+        /// networks require a fee
         #[clap(long, value_parser = NativeCurrencyAmount::coins_from_str)]
-        fee: NativeCurrencyAmount,
+        fee: Option<NativeCurrencyAmount>,
+        /// accept lustrations, which reveal the UTXOs of the inputs publicly.
+        /// No effect on the Baryon networks, which have no lustration
         #[clap(long, default_value = "false")]
         accept_lustrations: bool,
     },
@@ -59,6 +84,8 @@ pub(crate) enum PaymentCommand {
         /// format: address:amount address:amount ...
         #[clap(value_parser, num_args = 0.., value_delimiter = ' ')]
         outputs: Vec<Beneficiary>,
+        /// transaction fee, required: the node has no default fee for
+        /// transparent transactions
         #[clap(long, value_parser = NativeCurrencyAmount::coins_from_str)]
         fee: NativeCurrencyAmount,
     },
@@ -77,6 +104,8 @@ pub(crate) enum PaymentCommand {
         #[clap(long, required = false)]
         address: Option<String>,
 
+        /// accept lustrations, which reveal the UTXOs of the inputs publicly.
+        /// No effect on the Baryon networks, which have no lustration
         #[clap(long, required = false)]
         accept_lustrations: bool,
     },

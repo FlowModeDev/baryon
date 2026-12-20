@@ -1,5 +1,8 @@
 // Modified by the Baryon project, 2026: the network is passed where
-// the node's state now takes it (docs/design/emission.md, 2.3).
+// the node's state now takes it (docs/design/emission.md, 2.3); a dummy
+// handshake on a Baryon network carries the network's chain tag
+// (docs/design/test-network.md); the peers keep their standings in memory
+// when the arguments say so (`--ephemeral-peer-data`).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -7,6 +10,7 @@ use std::str::FromStr;
 use std::time::SystemTime;
 
 use libp2p::PeerId;
+use neptune_consensus::block::chain_tag::chain_tag;
 use neptune_consensus::block::Block;
 use neptune_mempool::mempool::Mempool;
 use neptune_p2p::peer::handshake_data::VersionString;
@@ -57,7 +61,9 @@ pub(crate) async fn mock_genesis_global_state_with_block(
     )
     .await;
 
-    let peers = Peers::initialize(&data_dir).await.unwrap();
+    let peers = Peers::initialize(&data_dir, cli.ephemeral_peer_data)
+        .await
+        .unwrap();
     peers.with_connected_mut(|connected| {
         for i in 0..peer_count {
             let peer_address =
@@ -262,7 +268,15 @@ pub fn get_dummy_version() -> VersionString {
 }
 
 /// Return a handshake object with a randomly set instance ID
+///
+/// Baryon: on a Baryon network the extra data holds the default flags and the
+/// network's chain tag, which a Baryon node requires of its peers.
 pub(crate) fn get_dummy_handshake_data_for_genesis(network: Network) -> HandshakeData {
+    let extra_data = if network.is_baryon_family() {
+        HandshakeData::extra_data_with_chain_tag(true, None, chain_tag(network).as_deref())
+    } else {
+        Default::default()
+    };
     HandshakeData {
         instance_id: rand::random(),
         tip_header: Block::genesis(network).header().to_owned(),
@@ -272,7 +286,7 @@ pub(crate) fn get_dummy_handshake_data_for_genesis(network: Network) -> Handshak
         is_archival_node: true,
         is_bootstrapper_node: false,
         timestamp: SystemTime::now(),
-        extra_data: Default::default(),
+        extra_data,
     }
 }
 

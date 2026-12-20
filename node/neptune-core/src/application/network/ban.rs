@@ -1,3 +1,7 @@
+// Modified by the Baryon project, 2026: a black list kept in memory only
+// (`--ephemeral-peer-data`) drops expired bans during the run and holds at
+// most 10,000 bans, dropping the oldest beyond that.
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs::File;
@@ -15,6 +19,11 @@ use serde::Serialize;
 
 /// How long a ban applies for.
 const BAN_DURATION: Duration = STANDING_HALF_LIFE;
+
+/// Baryon: the most bans a black list kept in memory only holds
+/// (`--ephemeral-peer-data`); beyond it the oldest bans are dropped. The
+/// same bound as the standings kept in memory.
+const MEMORY_BANS_CAP: usize = 10_000;
 
 /// Manages a persistent blacklist of IP addresses to enforce network-level
 /// bans.
@@ -111,6 +120,26 @@ impl BlackList {
     fn forget_expired_bans(&mut self) {
         self.list
             .retain(|_ip, banned_at| !Self::is_expired(*banned_at));
+    }
+
+    /// Baryon: for a black list kept in memory only
+    /// (`--ephemeral-peer-data`), drop the bans that have expired and,
+    /// beyond [`MEMORY_BANS_CAP`], the oldest ones, so that no address stays
+    /// in memory after its ban ends, however long the node runs, and the
+    /// list stays bounded however many addresses are banned.
+    pub(crate) fn forget_expired_and_excess_bans(&mut self) {
+        self.forget_expired_bans();
+        while self.list.len() > MEMORY_BANS_CAP {
+            let Some(oldest) = self
+                .list
+                .iter()
+                .min_by_key(|(_ip, banned_at)| **banned_at)
+                .map(|(ip, _banned_at)| *ip)
+            else {
+                break;
+            };
+            self.list.remove(&oldest);
+        }
     }
 
     /// Write the current blacklist to disk.
@@ -382,5 +411,44 @@ mod tests {
         black_list.unban(&ip);
 
         prop_assert!(!black_list.is_banned(&ip));
+    }
+
+    /// Baryon: a black list kept in memory drops a ban made 49 hours ago and
+    /// keeps one made 47 hours ago.
+    #[test]
+    fn a_black_list_in_memory_drops_bans_that_ended() {
+        let mut black_list = BlackList::new(PathBuf::from("not-saved.json"));
+        let ended = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 1));
+        let live = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
+        let hour = Duration::from_secs(60 * 60);
+        black_list.list.insert(ended, SystemTime::now() - 49 * hour);
+        black_list.list.insert(live, SystemTime::now() - 47 * hour);
+
+        black_list.forget_expired_and_excess_bans();
+
+        assert!(!black_list.list.contains_key(&ended));
+        assert!(black_list.list.contains_key(&live));
+    }
+
+    /// Baryon: a black list kept in memory holds at most
+    /// [`MEMORY_BANS_CAP`] bans and drops the oldest beyond that.
+    #[test]
+    fn a_black_list_in_memory_holds_the_cap_by_dropping_the_oldest_ban() {
+        let mut black_list = BlackList::new(PathBuf::from("not-saved.json"));
+        let now = SystemTime::now();
+        let address = |i: u32| IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+        let total = u32::try_from(MEMORY_BANS_CAP).unwrap() + 1;
+        for i in 0..total {
+            // Address 0 was banned the longest ago, the last one just now.
+            let age = Duration::from_secs(u64::from(total - i));
+            black_list.list.insert(address(i), now - age);
+        }
+
+        black_list.forget_expired_and_excess_bans();
+
+        assert_eq!(MEMORY_BANS_CAP, black_list.list.len());
+        assert!(!black_list.list.contains_key(&address(0)));
+        assert!(black_list.list.contains_key(&address(1)));
+        assert!(black_list.list.contains_key(&address(total - 1)));
     }
 }

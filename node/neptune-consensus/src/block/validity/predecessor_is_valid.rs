@@ -5,6 +5,10 @@
 // without the inherited offset, the burn of the previous block's fee, its
 // emission pool against its predecessor's, and the pool in the claim's output.
 // The parent's information carries its emission pool and takes the network.
+// The variant has no lustration (docs/design/emission.md, 5.3): it leaves out
+// rules 2.o to 2.s and their snippets, and its rule 2.m requires the six words
+// of the lustration status to be zero. Some lustration test helpers are
+// visible to the variant's tests.
 // Upstream's program is unchanged.
 
 use std::sync::OnceLock;
@@ -42,6 +46,7 @@ use tasm_lib::memory::encode_to_memory;
 use tasm_lib::memory::memcpy::MemCpy;
 use tasm_lib::memory::FIRST_NON_DETERMINISTICALLY_INITIALIZED_MEMORY_ADDRESS;
 use tasm_lib::mmr::calculate_new_peaks_from_append::CalculateNewPeaksFromAppend;
+use tasm_lib::prelude::BasicSnippet;
 use tasm_lib::prelude::DataType;
 use tasm_lib::prelude::TasmObject;
 use tasm_lib::structure::verify_nd_si_integrity::VerifyNdSiIntegrity;
@@ -191,21 +196,23 @@ impl PredecessorIsValidWitness {
                     &self.prev_block_transaction_mutator_set,
                 ));
 
-            // 2.o)
-            let prev_epoch = epochs.in_force_at(prev_block_height);
-            let prev_block_resets_lustration_status = prev_epoch.resets_lustration_status.value()
-                != 0
-                && prev_epoch.height.value() == prev_block_height.value();
-            let status = self.prev_block.header().pow.lustration_status();
-            if let (Ok(status), false) = (status, prev_block_resets_lustration_status) {
-                let kernel = &self.prev_block.body().transaction_kernel;
-                nondeterminism
-                    .individual_tokens
-                    .extend(VerifiedLustrationAmount::divined_tokens(
-                        &kernel.inputs,
-                        &kernel.announcements,
-                        status.max_lustrating_aocl_leaf_index,
-                    ));
+            // 2.o) Baryon: in the programs that check lustration only.
+            if program.checks_lustration() {
+                let prev_epoch = epochs.in_force_at(prev_block_height);
+                let prev_block_resets_lustration_status =
+                    prev_epoch.resets_lustration_status.value() != 0
+                        && prev_epoch.height.value() == prev_block_height.value();
+                let status = self.prev_block.header().pow.lustration_status();
+                if let (Ok(status), false) = (status, prev_block_resets_lustration_status) {
+                    let kernel = &self.prev_block.body().transaction_kernel;
+                    nondeterminism.individual_tokens.extend(
+                        VerifiedLustrationAmount::divined_tokens(
+                            &kernel.inputs,
+                            &kernel.announcements,
+                            status.max_lustrating_aocl_leaf_index,
+                        ),
+                    );
+                }
             }
         }
 
@@ -301,6 +308,9 @@ impl From<&PredecessorIsValidWitness> for PredecessorIsValidWitnessMemory {
 ///  - hash of the latest block below the activation height
 ///  - Baryon, in the variant that tracks the emission pool only: previous
 ///    block's emission pool
+///
+/// Baryon: that variant has no lustration, so the lustration status it
+/// outputs is six zero words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, GetSize, BFieldCodec)]
 pub struct PredecessorIsValid {
     /// Whether to verify the previous block's proof. Only ever false in tests.
@@ -326,6 +336,9 @@ pub struct PredecessorIsValid {
     /// which must follow from its predecessor's and which the claim's output
     /// carries on. True only on the Baryon networks. A compile-time variable
     /// like the two above.
+    ///
+    /// The Baryon networks have no lustration, so the same flag also leaves
+    /// out upstream's lustration rules; see [`Self::checks_lustration`].
     tracks_emission_pool: bool,
 }
 
@@ -464,6 +477,9 @@ impl PredecessorIsValid {
     /// parent's coinbase bound with the rules of an activated parent, which
     /// reach every mined parent only if the program is active from height 1
     /// (docs/design/emission.md, 4.3). Panics on a network where it is not.
+    ///
+    /// Baryon: the program checks lustration exactly on the networks whose
+    /// native rules do (docs/design/emission.md, 5.3). Panics otherwise.
     pub fn for_network(network: Network) -> Self {
         let tracks_emission_pool = network.is_baryon_family();
         assert!(
@@ -472,11 +488,29 @@ impl PredecessorIsValid {
                     == BlockHeight::genesis().next(),
             "the emission's rules must reach every mined parent on {network}"
         );
-        Self {
+        let program = Self {
             asserts_prev_block_work: !network.uses_randomx(),
             tracks_emission_pool,
             ..Self::new()
-        }
+        };
+        assert_eq!(
+            ConsensusRuleSet::uses_lustration(network),
+            program.checks_lustration(),
+            "the program's lustration rules must be the native rules' on {network}"
+        );
+        program
+    }
+
+    /// Baryon: whether this program applies upstream's lustration rules:
+    /// rules 2.o to 2.s, and rule 2.m's check that the previous block's
+    /// lustration status parses. True in every program but the variant that
+    /// tracks the emission pool. The Baryon networks have no lustration
+    /// (docs/design/emission.md, 5.3): that variant leaves those rules out,
+    /// with their snippets, and its rule 2.m requires instead that the six
+    /// words of the status be zero, as the native rules of those networks
+    /// do.
+    fn checks_lustration(&self) -> bool {
+        !self.tracks_emission_pool
     }
 
     /// Baryon: the subsidy snippet of this program's emission: upstream's, or
@@ -902,8 +936,17 @@ impl TritonProgram for PredecessorIsValid {
         let u192_safe_add = library.import(Box::new(U192SafeAdd));
         let difficulty_control = library.import(Box::new(DifficultyControl));
         let removal_records_are_unique = library.import(Box::new(RemovalRecordsAreUnique));
-        let verified_lustration_amount = library.import(Box::new(VerifiedLustrationAmount));
-        let push_pointer = library.import(Box::new(Push::new(DataType::Bfe)));
+        // Baryon: the lustration snippets, which only the programs that check
+        // lustration import, here as upstream does. Neither they nor what they
+        // import allocate static memory, so leaving them out moves no static
+        // address. In the variant without lustration, their labels name code
+        // that the variant leaves out, with every call to it.
+        let verified_lustration_amount = VerifiedLustrationAmount.entrypoint();
+        let push_pointer = Push::new(DataType::Bfe).entrypoint();
+        if self.checks_lustration() {
+            library.import(Box::new(VerifiedLustrationAmount));
+            library.import(Box::new(Push::new(DataType::Bfe)));
+        }
         let u128_sub = library.import(Box::new(U128Sub));
         let u64_add = library.import(Box::new(U64Add));
         let guesser_fee_addition_records = library.import(Box::new(GuesserFeeAdditionRecords));
@@ -921,6 +964,9 @@ impl TritonProgram for PredecessorIsValid {
         // the previous block's inputs.
         let swbf_claim_mutator_set_alloc = library.kmalloc(Digest::LEN as u32);
         // The messages of the previous block's lustration announcements.
+        //
+        // Baryon: allocated in every program, though the variant without
+        // lustration does not use it, so that no later static address moves.
         let lustrations_alloc = library.kmalloc(1);
         // The hash of the mutator set after the previous block, for the
         // claim's output.
@@ -2195,6 +2241,17 @@ impl TritonProgram for PredecessorIsValid {
                 return
         );
 
+        // Baryon: code of the lustration rules, which only the programs that
+        // check lustration hold. The variant without lustration
+        // (docs/design/emission.md, 5.3) has none of it, labels included.
+        let lustration_only = |code: Vec<LabelledInstruction>| {
+            if self.checks_lustration() {
+                code
+            } else {
+                Vec::new()
+            }
+        };
+
         // Appends the announcement's message to the lustration announcements.
         let remember_lustration = "predecessor_is_valid_remember_lustration".to_string();
         let remember_lustration_code = triton_asm!(
@@ -2211,6 +2268,24 @@ impl TritonProgram for PredecessorIsValid {
                 return
         );
 
+        // Remembers the announcement if it is a lustration announcement.
+        //
+        // Baryon: empty in the variant without lustration, where an
+        // announcement that starts with the lustration flag is an ordinary
+        // one. Leaves the stack as it finds it.
+        // BEFORE: _ prev_block_timestamp *announcement[i]_si num_announcements i
+        // AFTER:  _ prev_block_timestamp *announcement[i]_si num_announcements i
+        let remember_if_lustration = lustration_only(triton_asm!(
+            dup 2 addi 3 read_mem 2 pop 1
+            // _ prev_block_timestamp *announcement[i]_si num_announcements i message[0] message_length
+
+            push 0 eq push 0 eq swap 1 push {LUSTRATION_FLAG} eq mul
+            // _ prev_block_timestamp *announcement[i]_si num_announcements i is_lustration
+
+            skiz call {remember_lustration}
+            // _ prev_block_timestamp *announcement[i]_si num_announcements i
+        ));
+
         // The rules that look at each announcement of the previous block's
         // transaction, in one pass over the list. An announcement is
         // classified by its length and first words. The values the checks
@@ -2222,14 +2297,8 @@ impl TritonProgram for PredecessorIsValid {
                 dup 1 dup 1 eq skiz return
                 // _ prev_block_timestamp *announcement[i]_si num_announcements i
 
-                dup 2 addi 3 read_mem 2 pop 1
-                // _ prev_block_timestamp *announcement[i]_si num_announcements i message[0] message_length
-
-                push 0 eq push 0 eq swap 1 push {LUSTRATION_FLAG} eq mul
-                // _ prev_block_timestamp *announcement[i]_si num_announcements i is_lustration
-
                 // 2.o)
-                skiz call {remember_lustration}
+                {&remember_if_lustration}
                 // _ prev_block_timestamp *announcement[i]_si num_announcements i
 
                 dup 2 addi 4 read_mem 3 pop 1
@@ -2260,11 +2329,22 @@ impl TritonProgram for PredecessorIsValid {
                 recurse
         );
 
+        // The empty list of the lustration announcements, which the scan
+        // fills.
+        //
+        // Baryon: empty in the variant without lustration, which keeps no
+        // such list.
+        // BEFORE: _
+        // AFTER:  _
+        let new_lustrations_list = lustration_only(triton_asm!(
+            call {new_list}
+            push {lustrations_alloc.write_address()} write_mem 1 pop 1
+        ));
+
         // BEFORE: _ *w [prev_block_hash]
         // AFTER:  _ *w [prev_block_hash]
         let prev_block_announcement_rules = triton_asm!(
-            call {new_list}
-            push {lustrations_alloc.write_address()} write_mem 1 pop 1
+            {&new_lustrations_list}
             // _ *w [prev_block_hash]
 
             dup 5 {&read_prev_block_timestamp}
@@ -2619,6 +2699,35 @@ impl TritonProgram for PredecessorIsValid {
         let (rule_2l_prev, rule_2l_prev_code) = subroutine("rule_2l_prev", rule_2l_prev);
         let (rule_2s_prev, rule_2s_prev_code) = subroutine("rule_2s_prev", rule_2s_prev);
 
+        // The lustration status's reset, in the block that starts an epoch
+        // which resets it, or its update, in any other block.
+        //
+        // Baryon: empty in the variant without lustration.
+        // BEFORE: _ *w [prev_block_hash] *prev_claim_output
+        // AFTER:  _ *w [prev_block_hash] *prev_claim_output
+        let lustration_prev = lustration_only(triton_asm!(
+            {&prev_block_resets_lustration_status}
+            // _ *w [prev_block_hash] *prev_claim_output resets_lustration_status
+
+            dup 0 skiz call {lustration_reset_prev}
+            push 0 eq skiz call {lustration_update_prev}
+            // _ *w [prev_block_hash] *prev_claim_output
+        ));
+
+        // Baryon: empty in the variant without lustration.
+        // BEFORE: _ *w [prev_block_hash]
+        // AFTER:  _ *w [prev_block_hash]
+        let rule_2s_prev_call = lustration_only(triton_asm!(call { rule_2s_prev }));
+
+        // Baryon: the variant without lustration leaves out these
+        // subroutines, labels included; it calls none of them.
+        let remember_lustration_code = lustration_only(remember_lustration_code);
+        let rule_2q_prev_code = lustration_only(rule_2q_prev_code);
+        let rules_2o_2p_2r_prev_code = lustration_only(rules_2o_2p_2r_prev_code);
+        let lustration_reset_prev_code = lustration_only(lustration_reset_prev_code);
+        let lustration_update_prev_code = lustration_only(lustration_update_prev_code);
+        let rule_2s_prev_code = lustration_only(rule_2s_prev_code);
+
         let prev_block_epoch_rules = "predecessor_is_valid_prev_block_epoch_rules".to_string();
         let prev_block_epoch_rules_code = triton_asm!(
             // BEFORE: _ *w [prev_block_hash]
@@ -2672,11 +2781,7 @@ impl TritonProgram for PredecessorIsValid {
                 call {mutator_set_update_prev}
                 // _ *w [prev_block_hash] *prev_claim_output
 
-                {&prev_block_resets_lustration_status}
-                // _ *w [prev_block_hash] *prev_claim_output resets_lustration_status
-
-                dup 0 skiz call {lustration_reset_prev}
-                push 0 eq skiz call {lustration_update_prev}
+                {&lustration_prev}
                 // _ *w [prev_block_hash] *prev_claim_output
 
                 // Baryon: the pool rule, in the variant that tracks it.
@@ -2701,7 +2806,7 @@ impl TritonProgram for PredecessorIsValid {
                 call {rule_2l_prev}
                 // _ *w [prev_block_hash]
 
-                call {rule_2s_prev}
+                {&rule_2s_prev_call}
                 // _ *w [prev_block_hash]
 
                 return
@@ -2812,21 +2917,45 @@ impl TritonProgram for PredecessorIsValid {
 
         // The status parses when each of its words is a u32.
         //
-        // Baryon: so must the emission pool, in the variant that tracks it.
+        // Baryon: in the variant without lustration, each of its six words
+        // must be zero instead, as the native rule 2.m of the Baryon networks
+        // asks (docs/design/emission.md, 5.3).
+        // BEFORE: _ *w [prev_lustration_status]
+        // AFTER:  _ *w
+        let prev_lustration_status_encoding = if self.checks_lustration() {
+            triton_asm!(
+                {&vec![triton_asm!(
+                    dup 0 split pop 1 push 0 eq
+                    assert error_id {BlockValidationRule::BadLustrationCounterEncoding.error_id()}
+                    place {lustration_status_size - 1}
+                ); lustration_status_size].concat()}
+                // _ *w [prev_lustration_status]
+
+                pop {Digest::LEN} pop {lustration_status_size - Digest::LEN}
+                // _ *w
+            )
+        } else {
+            vec![
+                triton_asm!(
+                    push 0 eq
+                    assert error_id {BlockValidationRule::BadLustrationCounterEncoding.error_id()}
+                );
+                lustration_status_size
+            ]
+            .concat()
+        };
+
+        // The previous block's lustration status, as above.
+        //
+        // Baryon: and its emission pool must parse, in the variant that
+        // tracks it.
         // BEFORE: _ *w
         // AFTER:  _ *w
         let rule_2m_prev = triton_asm!(
             dup 0 {&read_prev_lustration_status}
             // _ *w [prev_lustration_status]
 
-            {&vec![triton_asm!(
-                dup 0 split pop 1 push 0 eq
-                assert error_id {BlockValidationRule::BadLustrationCounterEncoding.error_id()}
-                place {lustration_status_size - 1}
-            ); lustration_status_size].concat()}
-            // _ *w [prev_lustration_status]
-
-            pop {Digest::LEN} pop {lustration_status_size - Digest::LEN}
+            {&prev_lustration_status_encoding}
             // _ *w
 
             {&emission_pool_encoding_prev}
@@ -3626,6 +3755,12 @@ mod tests {
                 NativeCurrencyAmount::zero()
             };
 
+            // 2.m) Baryon: in the variant without lustration, the status's six
+            // words must be zero, which then decode.
+            if !self.checks_lustration() {
+                assert!(witness.prev_block_header.pow.lustration_words_are_zero());
+            }
+
             // 2.m)
             let prev_lustration_status = witness
                 .prev_block_header
@@ -3840,56 +3975,60 @@ mod tests {
                         <= prev_epoch.max_num_announcements.value()
                 );
 
-                let prev_block_resets_lustration_status =
-                    prev_epoch.resets_lustration_status.value() != 0
-                        && prev_epoch.height.value() == prev_block_height.value();
-                if prev_block_resets_lustration_status {
-                    // 2.p)
-                    assert_eq!(
-                        prev_epoch.lustration_counter_initial,
-                        prev_lustration_status.counter
-                    );
+                // 2.o to 2.r) Baryon: in the programs that check lustration
+                // only, with the secret input that 2.o reads.
+                if self.checks_lustration() {
+                    let prev_block_resets_lustration_status =
+                        prev_epoch.resets_lustration_status.value() != 0
+                            && prev_epoch.height.value() == prev_block_height.value();
+                    if prev_block_resets_lustration_status {
+                        // 2.p)
+                        assert_eq!(
+                            prev_epoch.lustration_counter_initial,
+                            prev_lustration_status.counter
+                        );
 
-                    // 2.q)
-                    assert_eq!(
-                        witness.prev_block_body.max_aocl_leaf_index(),
-                        prev_lustration_status.max_lustrating_aocl_leaf_index
-                    );
-                } else {
-                    let prev_prev_lustration_status = *LustrationStatus::decode(
-                        &parent_claim.output[Digest::LEN..Self::output_timestamp_offset()],
-                    )
-                    .unwrap();
-                    let threshold = prev_prev_lustration_status.max_lustrating_aocl_leaf_index;
+                        // 2.q)
+                        assert_eq!(
+                            witness.prev_block_body.max_aocl_leaf_index(),
+                            prev_lustration_status.max_lustrating_aocl_leaf_index
+                        );
+                    } else {
+                        let prev_prev_lustration_status = *LustrationStatus::decode(
+                            &parent_claim.output[Digest::LEN..Self::output_timestamp_offset()],
+                        )
+                        .unwrap();
+                        let threshold = prev_prev_lustration_status.max_lustrating_aocl_leaf_index;
 
-                    // 2.q)
-                    assert_eq!(
-                        threshold,
-                        prev_lustration_status.max_lustrating_aocl_leaf_index
-                    );
+                        // 2.q)
+                        assert_eq!(
+                            threshold,
+                            prev_lustration_status.max_lustrating_aocl_leaf_index
+                        );
 
-                    for input in &prev_transaction_kernel.inputs {
-                        let (range_start, _) = input
-                            .absolute_indices
-                            .aocl_range()
-                            .expect("every input's AOCL range is representable");
-                        if range_start <= threshold {
-                            tasm::tasmlib_io_read_secin___bfe();
+                        for input in &prev_transaction_kernel.inputs {
+                            let (range_start, _) = input
+                                .absolute_indices
+                                .aocl_range()
+                                .expect("every input's AOCL range is representable");
+                            if range_start <= threshold {
+                                tasm::tasmlib_io_read_secin___bfe();
+                            }
                         }
+                        // 2.o)
+                        let lustrated = prev_transaction_kernel
+                            .verified_lustration_amount(threshold, true)
+                            .expect("every input that must lustrate is announced");
+
+                        // 2.r)
+                        let expected_counter = prev_prev_lustration_status
+                            .counter
+                            .checked_sub(&lustrated)
+                            .expect("the lustration counter must not fall below zero");
+
+                        // 2.p)
+                        assert_eq!(expected_counter, prev_lustration_status.counter);
                     }
-                    // 2.o)
-                    let lustrated = prev_transaction_kernel
-                        .verified_lustration_amount(threshold, true)
-                        .expect("every input that must lustrate is announced");
-
-                    // 2.r)
-                    let expected_counter = prev_prev_lustration_status
-                        .counter
-                        .checked_sub(&lustrated)
-                        .expect("the lustration counter must not fall below zero");
-
-                    // 2.p)
-                    assert_eq!(expected_counter, prev_lustration_status.counter);
                 }
 
                 // 2.g, 2.z) Baryon: in the variant that tracks the emission
@@ -3926,8 +4065,12 @@ mod tests {
                     assert!(pool <= u128::try_from(emission::BARYON_EMISSION_CAP_NAU).unwrap());
                 }
 
-                // 2.s)
-                assert!(prev_lustration_status.counter <= prev_epoch.lustration_counter_initial);
+                // 2.s) Baryon: in the programs that check lustration only.
+                if self.checks_lustration() {
+                    assert!(
+                        prev_lustration_status.counter <= prev_epoch.lustration_counter_initial
+                    );
+                }
             }
 
             tasm::tasmlib_io_write_to_stdout___digest(prev_block_hash);
@@ -5390,13 +5533,16 @@ mod tests {
         thread_local! {
             /// The lustration status the grandparent of a lustration chain
             /// carries, set by the test that builds the chain.
-            static GRANDPARENT_LUSTRATION_STATUS: Cell<Option<LustrationStatus>> =
+            ///
+            /// Baryon: visible to the Baryon variant's tests (`baryon.rs`),
+            /// as are the helpers below that they reuse.
+            pub(super) static GRANDPARENT_LUSTRATION_STATUS: Cell<Option<LustrationStatus>> =
                 const { Cell::new(None) };
         }
 
         /// As [unproven_fixture_grandparent], with the lustration status the
         /// test set.
-        fn lustrating_grandparent(
+        pub(super) fn lustrating_grandparent(
             generated_header: BlockHeader,
             body: BlockBody,
             _appendix: BlockAppendix,
@@ -5469,7 +5615,7 @@ mod tests {
         /// transaction is the deterministic one with this many inputs, packed
         /// and then edited by this function, and a next body and header for
         /// it. Also returns the transparent inputs.
-        fn chain_with_inputs(
+        pub(super) fn chain_with_inputs(
             num_inputs: usize,
             build_grandparent: fn(BlockHeader, BlockBody, BlockAppendix) -> Block,
             edit_kernel: impl FnOnce(&[TransparentInput], TransactionKernel) -> TransactionKernel,
@@ -5680,7 +5826,7 @@ mod tests {
 
         /// A status under which every input of the lustration chain must
         /// lustrate.
-        fn lustrating_status(counter: NativeCurrencyAmount) -> LustrationStatus {
+        pub(super) fn lustrating_status(counter: NativeCurrencyAmount) -> LustrationStatus {
             LustrationStatus {
                 counter,
                 max_lustrating_aocl_leaf_index: u64::MAX / 2,

@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the tests give `send` its fee, which is
+// now optional (public test network, default fee).
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -369,7 +372,7 @@ mod tests {
         let resp = client
             .send(
                 send_amt,
-                fee,
+                Some(fee),
                 recipient,
                 None,
                 None,
@@ -467,7 +470,7 @@ mod tests {
         let send_resp = alice_client
             .send(
                 send_amt.into(),
-                fee,
+                Some(fee),
                 bob_address,
                 None,
                 None,

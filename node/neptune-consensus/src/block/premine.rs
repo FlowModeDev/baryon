@@ -1,5 +1,6 @@
 // Modified by the Baryon project, 2026: no premine on the Baryon
-// networks, whose genesis holds one output that nobody can open.
+// networks, whose genesis holds one output that nobody can open; a test that
+// block 1 there starts no lustration status (docs/design/emission.md, 5.3).
 
 use neptune_mutator_set::addition_record::AdditionRecord;
 use neptune_mutator_set::commit;
@@ -450,18 +451,15 @@ mod tests {
             assert_eq!(0, genesis.body().max_aocl_leaf_index(), "{network}");
 
             // A block template on the genesis block: with an empty genesis,
-            // its leaf index arithmetic went below zero. Block 1
-            // starts the lustration of the network with the subsidy of one
-            // block, over the leaves up to its own.
+            // its leaf index arithmetic went below zero. The Baryon networks
+            // have no lustration (docs/design/emission.md, 5.3): block 1
+            // starts no lustration status, so its six status words are zero,
+            // next to a pool that decodes.
             let block = crate::block::test_helpers::invalid_empty_block(&genesis, network);
             assert_eq!(genesis.header().height.next(), block.header().height);
-            let lustration = block.header().pow.lustration_status().unwrap();
-            assert_eq!(INITIAL_BLOCK_SUBSIDY, lustration.counter, "{network}");
-            assert_eq!(
-                block.body().max_aocl_leaf_index(),
-                lustration.max_lustrating_aocl_leaf_index,
-                "{network}"
-            );
+            assert!(block.header().pow.lustration_words_are_zero(), "{network}");
+            assert!(block.header().pow.emission_pool().is_ok(), "{network}");
+            assert!(block.body().max_aocl_leaf_index() > 0, "{network}");
         }
     }
 
@@ -476,7 +474,7 @@ mod tests {
             ),
             (
                 "8d838ab2493973f65d41a74a33d7a9954f40756badf37d48a0b56ed0921d69e437e51d07a07445ff",
-                "530ccdc9ac5dedc2e0ffb8df5d419099fd7395e91f9528eb962774be93886e12ac287cb86de31b8c",
+                "a7d2b65ff71d51a9d672daa83aa08889b9a83363804ac4466fa5e3f969faace08531db9b77857e14",
             ),
         ]
         .map(|(marker, genesis)| (marker.to_string(), genesis.to_string()));

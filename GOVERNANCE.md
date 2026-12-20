@@ -21,8 +21,11 @@ with one maintainer, and the arrangement it aims for.
   - The node's source contains no alert messages, administrator keys or remote
     switches.
   - The list of bootstrap peers is empty for the Baryon networks
-    (`node/neptune-core/src/application/network/address_book.rs`), so a node
-    connects only to the peers its operator names.
+    (`baryon_bootstrap_peers` in `node/neptune-primitives/src/network.rs`),
+    so a node joins only through the peers its operator names with
+    `--peer`, and learns further peers from those it reaches. The test
+    network will get one entry, the project's seed node, pinned to the seed's
+    key; `--no-bootstrap` makes a node skip it.
   - The release configuration installs no updater
     (`install-updater = false` in `node/dist-workspace.toml`).
 - **Every node enforces the rules itself.** In its default configuration a

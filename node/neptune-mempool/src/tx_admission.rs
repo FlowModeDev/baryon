@@ -1,3 +1,7 @@
+// Modified by the Baryon project, 2026: the Baryon networks have no
+// lustration, so admission there ignores any lustration status
+// (docs/design/emission.md, 5.3).
+
 //! The rules deciding which transactions this node admits to its mempool.
 //!
 //! These are *policy*, not consensus. A transaction refused here is not
@@ -130,7 +134,7 @@ fn admissible_count(max_num_per_block: usize) -> usize {
 /// are outputs of mempool members..
 ///
 /// `lustration_status` is `None` on networks and heights where lustrations do
-/// not yet apply.
+/// not yet apply. Baryon: on a network without lustration it is ignored.
 ///
 /// Checks run cheapest first, so that the transaction's proof is verified only
 /// once nothing cheaper rejects it. Callers must therefore not verify the
@@ -226,6 +230,10 @@ pub async fn admissible(
         }
     }
 
+    // Baryon: a network without lustration ignores any status a caller gives
+    // (docs/design/emission.md, 5.3).
+    let lustration_status =
+        lustration_status.filter(|_| ConsensusRuleSet::uses_lustration(network));
     if let Some(lustration_status) = lustration_status {
         let lustrated = kernel.verified_lustration_amount(
             lustration_status.max_lustrating_aocl_leaf_index,
@@ -735,6 +743,51 @@ mod tests {
         assert_eq!(
             Err(TxAdmissionError::Invalid),
             admission(&untouched, &recent).await
+        );
+    }
+
+    /// Baryon (docs/design/emission.md, 5.3): a network without lustration
+    /// admits inputs that a lustration status makes lustrate, even when a
+    /// caller passes one; an upstream network refuses them for their missing
+    /// lustrations.
+    #[apply(shared_tokio_runtime)]
+    async fn baryon_admission_ignores_a_lustration_status() {
+        let now = Timestamp::now();
+        let msa_and_records = mutator_set_with_records(2);
+        let mutator_set_hash = msa_and_records.mutator_set_accumulator.hash();
+        let recent =
+            RecentMutatorSets::for_mutator_set(msa_and_records.mutator_set_accumulator.clone());
+        let mut transaction = spending(
+            msa_and_records.unpacked_removal_records(),
+            mutator_set_hash,
+            now,
+        );
+        transaction.proof = TransactionProof::SingleProof(NeptuneProof::valid_mock());
+
+        // Every input lies under this threshold, and the counter is empty.
+        let lustration_status = Some(LustrationStatus {
+            counter: NativeCurrencyAmount::coins(0),
+            max_lustrating_aocl_leaf_index: u64::MAX,
+        });
+        let admission = async |network: Network| {
+            admissible(
+                (&transaction).into(),
+                &recent,
+                lustration_status,
+                false,
+                now,
+                network,
+                ConsensusRuleSet::default(),
+            )
+            .await
+        };
+
+        assert_eq!(Ok(()), admission(Network::BaryonTestnetMock).await);
+        assert_eq!(
+            Err(TxAdmissionError::Lustration(
+                TransactionLustrationError::MissingLustrationAnnouncement
+            )),
+            admission(Network::TestnetMock).await
         );
     }
 

@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the test gives `send` its fee, which
+// is now optional (public test network, default fee).
+
 mod common;
 
 use common::genesis_node::GenesisNode;
@@ -65,7 +68,7 @@ pub async fn block_with_many_inputs_propagates() -> anyhow::Result<()> {
         .send(
             vec![small_output; NUM_INPUTS],
             Default::default(),
-            NativeCurrencyAmount::zero(),
+            Some(NativeCurrencyAmount::zero()),
             Timestamp::now(),
             accept_lustrations,
         )
@@ -98,7 +101,7 @@ pub async fn block_with_many_inputs_propagates() -> anyhow::Result<()> {
         .send(
             vec![(alice_address, balance.checked_sub(&fee).unwrap())],
             Default::default(),
-            fee,
+            Some(fee),
             Timestamp::now(),
             accept_lustrations,
         )

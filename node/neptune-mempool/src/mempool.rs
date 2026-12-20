@@ -2,7 +2,8 @@
 // network, whose burn may change the mutator set after a block
 // (docs/design/emission.md, 2.3); on the Baryon networks it refuses a
 // transaction or a link whose fee does not pay its burn (docs/design/emission.md,
-// 2.4).
+// 2.4); on the Baryon test network a SingleProof-capable node updates every
+// SingleProof-backed transaction after a block, not only its own.
 
 //! An implementation of a mempool to store broadcast transactions waiting to be
 //! mined.
@@ -2212,9 +2213,17 @@ impl Mempool {
                 // If the transaction was initiated locally, i.e. deemed
                 // critical, *and* node can produce single-proofs, transaction
                 // should be updated immediately (and be kept in mempool).
+                //
+                // Baryon: on the test network, whose proofs are mocked, an
+                // update costs nothing, so a SingleProof-capable node updates
+                // other nodes' transactions too. Otherwise a payment from a
+                // node that does not compose reaches a composer, updated by its
+                // sender, only after the composer has composed the next block
+                // without it, block after block.
                 TransactionProof::SingleProof(sp) => {
                     if self.tx_proving_capability == TxProvingCapability::SingleProof
-                        && tx.upgrade_priority == UpgradePriority::Critical
+                        && (tx.upgrade_priority == UpgradePriority::Critical
+                            || self.network == Network::BaryonTestnetMock)
                     {
                         // Node initiated transaction and can update.
                         let update_sp = MempoolUpdateJob::SingleProof {
@@ -4842,6 +4851,53 @@ mod tests {
                 panic!("own proof-backed link must produce a link update job");
             };
             assert_eq!(own_link.txid(), old_link_tx.txid());
+        }
+
+        /// Baryon: on the test network, whose proofs are mocked, a
+        /// SingleProof-capable node updates every SingleProof-backed
+        /// transaction after a block, other nodes' too; elsewhere only its own
+        /// (public test network, payments from nodes that do not compose).
+        #[test]
+        fn baryon_test_network_updates_foreign_single_proof_transactions() {
+            use neptune_consensus::block::test_helpers::invalid_empty_block;
+
+            use crate::mempool_update_job::MempoolUpdateJob;
+
+            for (network, expected_jobs) in [(Network::BaryonTestnetMock, 2), (Network::Main, 1)] {
+                let genesis_block = Block::genesis(network);
+                let mut mempool = Mempool::new(
+                    ByteSize::gb(1),
+                    TxProvingCapability::SingleProof,
+                    &genesis_block,
+                    network,
+                );
+
+                // A fee high enough to pay any burn of these kernels.
+                let [own, foreign] =
+                    make_plenty_mock_transaction_supported_by_invalid_single_proofs(2)
+                        .into_iter()
+                        .map(|mut tx| {
+                            tx.kernel = TransactionKernelModifier::default()
+                                .fee(NativeCurrencyAmount::coins(10))
+                                .modify(tx.kernel);
+                            tx
+                        })
+                        .collect::<Vec<_>>()
+                        .try_into()
+                        .unwrap();
+                assert!(!own.kernel.inputs.is_empty() && !foreign.kernel.inputs.is_empty());
+                mempool.insert(own, UpgradePriority::Critical);
+                mempool.insert(foreign, UpgradePriority::Irrelevant);
+                assert_eq!(2, mempool.len(), "{network}");
+
+                let block1 = invalid_empty_block(&genesis_block, network);
+                let (_events, update_jobs) = mempool.update_with_block(&block1).unwrap();
+                let single_proof_jobs = update_jobs
+                    .iter()
+                    .filter(|job| matches!(job, MempoolUpdateJob::SingleProof { .. }))
+                    .count();
+                assert_eq!(expected_jobs, single_proof_jobs, "{network}");
+            }
         }
 
         #[test]

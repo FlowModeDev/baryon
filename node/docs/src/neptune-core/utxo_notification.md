@@ -1,3 +1,5 @@
+<!-- Modified by the Baryon project, 2026: the send example uses the options of Baryon's neptune-cli, whose fee is optional on the Baryon networks. -->
+
 # Utxo Notification
 
 When a sender creates a payment it is necessary to transfer some secrets to the recipient in order for the recipient to identify and claim the payment.
@@ -132,10 +134,10 @@ The idea here is that the transfer and ongoing storage takes place completely ou
 1. The sender creates a transaction with one or more `OffChain` outputs. With `neptune-cli`, this is done with
 
 ```
-neptune-cli send <address> <amount> <fee> <receiver_tag> <notify_self> off-chain
+neptune-cli send <address> <amount> --receiver-tag <receiver_tag> --notify-self <notify_self> --notify-other off-chain
 ```
 
-   where the last argument selects off-chain notification for the recipient's output, and `<notify_self>` (`on-chain` or `off-chain`) does the same for the change output. For each off-chain output, `neptune-core` produces an `EncryptedUtxoNotification` containing the fields `flag` (the key type), `receiver_identifier`, and `ciphertext(utxo, sender_randomness)`.   Note that these are the same fields stored in an `Announcement` for on-chain notifications. Its standard serialization is a bech32m string. `neptune-cli` writes one utxo-transfer JSON file per off-chain output into the `utxo-transfer` directory under the data directory, and prints instructions for sender and receiver.
+   where `--notify-other off-chain` selects off-chain notification for the recipient's output, and `--notify-self` (`on-chain` or `off-chain`) does the same for the change output. Both default to `on-chain`. On the Baryon networks `--fee` is optional: without it the node pays the least fee that covers the burn of the payment's weight. For each off-chain output, `neptune-core` produces an `EncryptedUtxoNotification` containing the fields `flag` (the key type), `receiver_identifier`, and `ciphertext(utxo, sender_randomness)`.   Note that these are the same fields stored in an `Announcement` for on-chain notifications. Its standard serialization is a bech32m string. `neptune-cli` writes one utxo-transfer JSON file per off-chain output into the `utxo-transfer` directory under the data directory, and prints instructions for sender and receiver.
 
 2. Some external process then transfers the serialized data to the intended recipient.
 

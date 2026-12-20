@@ -1,6 +1,11 @@
 // Modified by the Baryon project, 2026: Baryon main uses main-net
 // proving work; no premine or claims pool in the Baryon lustration counter;
-// the generations are counted per network.
+// the generations are counted per network; the Baryon networks have no
+// lustration, so `first_lustration_block` gives `None` there and their epoch's
+// lustration fields are zero (docs/design/emission.md, 5.3); a test that only
+// mock-proof networks have a difficulty rule that resets, and
+// `infer_from_compiled`, the inferred rule set without the override of tests,
+// which the chain tag reads (docs/design/test-network.md).
 
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::network::Network;
@@ -192,9 +197,19 @@ impl ConsensusRuleSet {
             return overriding;
         }
 
-        let first_lustration_block = Self::first_lustration_block(network);
+        Self::infer_from_compiled(network, block_height)
+    }
+
+    /// Baryon: [`Self::infer_from`] without the override that a test may put
+    /// in place, so always the compiled rule set. The chain tag and the
+    /// genesis block of the Baryon test network read it, since a value
+    /// computed once per process must not depend on which test happens to
+    /// compute it (docs/design/test-network.md).
+    pub fn infer_from_compiled(network: Network, block_height: BlockHeight) -> Self {
         match network {
             Network::Main => {
+                let first_lustration_block =
+                    Self::first_lustration_block(network).expect("main net lustrates");
                 if block_height < BLOCK_HEIGHT_HARDFORK_ALPHA_MAIN_NET {
                     ConsensusRuleSet::Reboot
                 } else if block_height < BLOCK_HEIGHT_HARDFORK_TVMV_PROOF_V1_MAIN_NET {
@@ -212,6 +227,8 @@ impl ConsensusRuleSet {
                 }
             }
             Network::Testnet(0) => {
+                let first_lustration_block =
+                    Self::first_lustration_block(network).expect("testnet-0 lustrates");
                 if block_height < BLOCK_HEIGHT_HARDFORK_ALPHA_TESTNET {
                     ConsensusRuleSet::Reboot
                 } else if block_height < BLOCK_HEIGHT_HARDFORK_TVMV_PROOF_V1_TESTNET {
@@ -310,9 +327,19 @@ impl ConsensusRuleSet {
     pub fn epoch_table(network: Network) -> EpochTable {
         let activation_height = Self::epsilon_activation_block_height(network);
         let rule_set = Self::infer_from(network, activation_height);
-        let initial_counter = Self::lustration_counter_initial(network, activation_height)
-            .expect("all hard fork epsilon blocks lustrate");
-        let epoch_resets_lustration = Self::resets_lustration_status(network, activation_height);
+
+        // Baryon: a network without lustration writes zero into both
+        // lustration fields. The fields stay, since the program reads the
+        // epoch's fields by their offsets.
+        let (initial_counter, epoch_resets_lustration) = if Self::uses_lustration(network) {
+            (
+                Self::lustration_counter_initial(network, activation_height)
+                    .expect("all hard fork epsilon blocks lustrate"),
+                Self::resets_lustration_status(network, activation_height),
+            )
+        } else {
+            (NativeCurrencyAmount::zero(), false)
+        };
         EpochTable::new(&[Epoch {
             height: activation_height.into(),
             minimum_block_time: network.minimum_block_time(),
@@ -565,8 +592,32 @@ impl ConsensusRuleSet {
         }
     }
 
-    pub fn first_lustration_block(network: Network) -> BlockHeight {
-        match network {
+    /// Baryon: whether the network has the lustration rules: the lustration
+    /// status in the block header, the lustration announcements and the
+    /// lustration counter. The Baryon networks have none of them
+    /// (docs/design/emission.md, 5.3); there the six words of the lustration
+    /// status in the PoW field are zero in every block.
+    ///
+    /// Every lustration rule, native or in a program, follows from this
+    /// switch: the native rules through [`Self::first_lustration_block`], and
+    /// the block program through the variant that the network selects.
+    ///
+    /// The decision is [`Network::uses_lustration`], whose match has no
+    /// wildcard arm, so a network that is added later must be given its
+    /// lustration rule before the code compiles. A test checks that the
+    /// switch is off exactly on the Baryon family.
+    pub const fn uses_lustration(network: Network) -> bool {
+        network.uses_lustration()
+    }
+
+    /// The lowest height at which blocks lustrate on this network. `None` on
+    /// a network without lustration (see [`Self::uses_lustration`]).
+    pub fn first_lustration_block(network: Network) -> Option<BlockHeight> {
+        if !Self::uses_lustration(network) {
+            return None;
+        }
+
+        let first_lustration_block = match network {
             Network::Main => BLOCK_HEIGHT_HARDFORK_BETA_MAIN_NET,
             Network::Testnet(0) => BLOCK_HEIGHT_HARDFORK_BETA_TESTNET,
             // Using block height one means that all blocks must lustrate,
@@ -574,7 +625,8 @@ impl ConsensusRuleSet {
             // leafs indistinguishable from premine AOCLs and those produced in
             // block 1 must lustrate.
             _ => BlockHeight::genesis().next(),
-        }
+        };
+        Some(first_lustration_block)
     }
 
     pub fn latest_checkpoint(network: Network) -> BlockHeight {
@@ -604,19 +656,24 @@ impl ConsensusRuleSet {
 
     /// Whether a block at this height resets the lustration status: the
     /// first block of hard fork beta and of hard fork gamma.
+    ///
+    /// Baryon: never on a network without lustration.
     pub(crate) fn resets_lustration_status(network: Network, block_height: BlockHeight) -> bool {
-        block_height == Self::first_lustration_block(network)
-            || block_height == Self::hardfork_gamma_activation_block_height(network)
+        Self::first_lustration_block(network).is_some_and(|first_lustration_block| {
+            block_height == first_lustration_block
+                || block_height == Self::hardfork_gamma_activation_block_height(network)
+        })
     }
 
     /// The value the lustration counter started from at the last reset by
     /// this height: the premine, the claims pool and the subsidy mined by
-    /// the reset. None before lustration began.
+    /// the reset. None before lustration began, and on a network without
+    /// lustration.
     pub(crate) fn lustration_counter_initial(
         network: Network,
         block_height: BlockHeight,
     ) -> Option<NativeCurrencyAmount> {
-        let first_hf_beta_block = Self::first_lustration_block(network);
+        let first_hf_beta_block = Self::first_lustration_block(network)?;
         let first_hf_gamma_block = Self::hardfork_gamma_activation_block_height(network);
         assert!(
             first_hf_beta_block.get_generation_on(network).is_zero()
@@ -819,14 +876,50 @@ pub(crate) mod tests {
 
     /// The proven rules have no difficulty-reset branch, so a network that
     /// resets its difficulty cannot require real proofs.
+    ///
+    /// Baryon: written over the difficulty rule, whose match below has no
+    /// wildcard arm, so that a new variant must be classified here.
     #[test]
     fn only_mock_proof_networks_reset_their_difficulty() {
+        use neptune_primitives::network::DifficultyRule;
+
         for network in Network::all_networks() {
+            // The exhaustive match is the point: `matches!` would not make a
+            // new variant fail to compile here.
+            #[allow(clippy::match_like_matches_macro)]
+            let departs_from_the_controller = match network.difficulty_rule() {
+                DifficultyRule::Controller => false,
+                DifficultyRule::ResetToGenesis { .. } => true,
+            };
+            assert!(
+                !departs_from_the_controller || network.use_mock_proof(),
+                "{network:?}"
+            );
             assert!(
                 network.difficulty_reset_interval().is_none() || network.use_mock_proof(),
                 "{network:?}"
             );
         }
+    }
+
+    /// Baryon: the compiled rule set ignores the override of tests, which
+    /// `infer_from` follows.
+    #[test]
+    fn the_compiled_rule_set_ignores_the_override() {
+        let network = Network::BaryonTestnetMock;
+        let height = BlockHeight::genesis().next();
+        let compiled = ConsensusRuleSet::infer_from_compiled(network, height);
+        assert_eq!(compiled, ConsensusRuleSet::infer_from(network, height));
+
+        let overridden = ConsensusRuleSet::HardforkDelta;
+        assert_ne!(compiled, overridden);
+        tokio_runtime().block_on(overridden.overriding(async {
+            assert_eq!(overridden, ConsensusRuleSet::infer_from(network, height));
+            assert_eq!(
+                compiled,
+                ConsensusRuleSet::infer_from_compiled(network, height)
+            );
+        }));
     }
 
     #[test]
@@ -857,6 +950,78 @@ pub(crate) mod tests {
                 bfe!(rule_set.min_swbf_padded_rows(network)),
                 epoch.min_swbf_padded_rows
             );
+        }
+    }
+
+    /// Baryon (docs/design/emission.md, 5.3): the lustration switch is off
+    /// exactly on the Baryon networks, and the upstream networks keep the
+    /// heights at which their lustration starts.
+    #[test]
+    fn only_the_baryon_networks_have_no_lustration() {
+        for network in Network::all_networks() {
+            assert_eq!(
+                !network.is_baryon_family(),
+                ConsensusRuleSet::uses_lustration(network),
+                "{network:?}"
+            );
+            assert_eq!(
+                ConsensusRuleSet::uses_lustration(network),
+                ConsensusRuleSet::first_lustration_block(network).is_some(),
+                "{network:?}"
+            );
+        }
+
+        assert_eq!(
+            Some(BLOCK_HEIGHT_HARDFORK_BETA_MAIN_NET),
+            ConsensusRuleSet::first_lustration_block(Network::Main)
+        );
+        assert_eq!(
+            Some(BLOCK_HEIGHT_HARDFORK_BETA_TESTNET),
+            ConsensusRuleSet::first_lustration_block(Network::Testnet(0))
+        );
+        for network in [Network::TestnetMock, Network::RegTest, Network::Testnet(1)] {
+            assert_eq!(
+                Some(BlockHeight::genesis().next()),
+                ConsensusRuleSet::first_lustration_block(network),
+                "{network:?}"
+            );
+        }
+    }
+
+    /// Baryon: on the Baryon networks no height has a lustration rule, resets
+    /// the lustration status or starts a lustration counter, and the epoch's
+    /// two lustration fields are zero.
+    #[test]
+    fn baryon_networks_have_no_lustration_rule_at_any_height() {
+        let dummy_count = 55647;
+        for network in [Network::Baryon, Network::BaryonTestnetMock] {
+            assert_eq!(None, ConsensusRuleSet::first_lustration_block(network));
+            for height in [0u64, 1, 2, 1_000_000] {
+                let height = BlockHeight::from(height);
+                assert_eq!(
+                    None,
+                    ConsensusRuleSet::lustration_rule(network, height, dummy_count),
+                    "{network:?} at height {height}"
+                );
+                assert!(
+                    !ConsensusRuleSet::resets_lustration_status(network, height),
+                    "{network:?} at height {height}"
+                );
+                assert_eq!(
+                    None,
+                    ConsensusRuleSet::lustration_counter_initial(network, height),
+                    "{network:?} at height {height}"
+                );
+            }
+
+            for epoch in ConsensusRuleSet::epoch_table(network).epochs() {
+                assert_eq!(
+                    NativeCurrencyAmount::zero(),
+                    epoch.lustration_counter_initial,
+                    "{network:?}"
+                );
+                assert_eq!(bfe!(0), epoch.resets_lustration_status, "{network:?}");
+            }
         }
     }
 
@@ -953,7 +1118,7 @@ pub(crate) mod tests {
     #[test]
     fn tvm_v1_preceeds_hf_beta() {
         let network = Network::Main;
-        let first_lustration_block = ConsensusRuleSet::first_lustration_block(network);
+        let first_lustration_block = ConsensusRuleSet::first_lustration_block(network).unwrap();
         assert_eq!(
             ConsensusRuleSet::TvmProofVersion1,
             ConsensusRuleSet::infer_from(network, first_lustration_block.previous().unwrap())

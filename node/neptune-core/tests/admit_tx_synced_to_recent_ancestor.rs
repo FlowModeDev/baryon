@@ -1,5 +1,6 @@
 // Modified by the Baryon project, 2026: the mutator set after a
-// block takes the network (docs/design/emission.md, 2.3).
+// block takes the network (docs/design/emission.md, 2.3); the test gives
+// `send` its fee, which is now optional (public test network, default fee).
 
 mod common;
 
@@ -152,7 +153,7 @@ async fn rpc_accepts_tx_synced_to_ancestor(
         .send(
             vec![(bob_address, payment_amount)],
             Default::default(),
-            fee_amount,
+            Some(fee_amount),
             Timestamp::now(),
             accept_lustrations,
         )

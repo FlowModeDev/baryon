@@ -1,6 +1,8 @@
 // Modified by the Baryon project, 2026: the PoW field carries the
 // Baryon emission pool in four of its free words
-// (docs/design/emission.md, section 4.1).
+// (docs/design/emission.md, section 4.1); a check that the six words of the
+// lustration status are zero, as the Baryon networks require
+// (docs/design/emission.md, 5.3).
 
 use std::fmt::Display;
 
@@ -368,6 +370,20 @@ impl<const MERKLE_TREE_HEIGHT: usize> Pow<MERKLE_TREE_HEIGHT> {
         Ok(*lustration_status)
     }
 
+    /// Baryon: whether the six words of the lustration status are all zero,
+    /// which the Baryon networks require of every block (their rule 2.m;
+    /// docs/design/emission.md, 5.3). It reads the same six raw words that
+    /// [`Self::lustration_status`] decodes, without decoding them, so that the
+    /// native rule and the block program check identical words.
+    pub fn lustration_words_are_zero(&self) -> bool {
+        let [e0, e1, e2, e3, e4] = self.path_a[MERKLE_TREE_HEIGHT - 2].values();
+        let e5 = self.path_a[MERKLE_TREE_HEIGHT - 1].values()[0];
+
+        [e0, e1, e2, e3, e4, e5]
+            .into_iter()
+            .all(|word| word.value() == 0)
+    }
+
     fn set_lustration_status_raw(&mut self, raw_values: [BFieldElement; 6]) {
         let [e0, e1, e2, e3, e4, e5] = raw_values;
 
@@ -636,6 +652,71 @@ pub(crate) mod tests {
             1_000_804,
             PowValidationError::CannotParseEmissionPool.error_id()
         );
+    }
+
+    /// Baryon: the check of the lustration words reads each of the six
+    /// words that the status setter writes, and none of the words that the
+    /// emission pool and the version take; the setters do not clash.
+    #[test]
+    fn lustration_words_are_zero_reads_exactly_the_six_status_words() {
+        assert!(Pow::<29>::default().lustration_words_are_zero());
+
+        for position in 0..6 {
+            for word in [1u64, 1 << 32] {
+                let mut raw = [bfe!(0); 6];
+                raw[position] = bfe!(word);
+                let mut pow = Pow::<29>::default();
+                pow.set_lustration_status_raw(raw);
+                assert!(
+                    !pow.lustration_words_are_zero(),
+                    "word {position} set to {word}"
+                );
+            }
+        }
+
+        let pool = NativeCurrencyAmount::coins(128);
+        let mut pow = Pow::<29>::default();
+        pow.set_emission_pool(pool);
+        pow.set_version_in_pow(bfe!(7));
+        assert!(pow.lustration_words_are_zero());
+
+        pow.set_lustration_status(LustrationStatus::default());
+        assert!(pow.lustration_words_are_zero());
+        assert_eq!(Ok(pool), pow.emission_pool());
+        assert_eq!(bfe!(7), pow.version_in_pow());
+
+        pow.set_lustration_status(LustrationStatus {
+            counter: NativeCurrencyAmount::coins(5),
+            max_lustrating_aocl_leaf_index: 0,
+        });
+        assert!(!pow.lustration_words_are_zero());
+        assert_eq!(Ok(pool), pow.emission_pool());
+    }
+
+    /// Baryon: the genesis block and a block template on it carry six zero
+    /// lustration words, the template next to a pool that is not zero.
+    /// Upstream's block 1 starts its lustration status there instead.
+    #[test]
+    fn baryon_genesis_and_block_1_have_zero_lustration_words() {
+        for network in [Network::Baryon, Network::BaryonTestnetMock] {
+            let genesis = Block::genesis(network);
+            assert!(
+                genesis.header().pow.lustration_words_are_zero(),
+                "{network}"
+            );
+
+            let block1 = invalid_empty_block(&genesis, network);
+            let pow = block1.header().pow;
+            assert!(pow.lustration_words_are_zero(), "{network}");
+            assert!(
+                pow.emission_pool().unwrap() > NativeCurrencyAmount::zero(),
+                "{network}"
+            );
+        }
+
+        let network = Network::RegTest;
+        let block1 = invalid_empty_block(&Block::genesis(network), network);
+        assert!(!block1.header().pow.lustration_words_are_zero());
     }
 
     /// Baryon: every genesis block starts the pool at zero.

@@ -1,7 +1,10 @@
 // Modified by the Baryon project, 2026: supply figures count
 // upstream's premine and claims pool only on upstream's networks; the mutator
 // set after a block and its addition records take the network, whose burn may
-// change them (docs/design/emission.md, 2.3).
+// change them (docs/design/emission.md, 2.3); on the Baryon networks the block
+// index keeps each stored block's emission totals, the supply figures follow
+// the Baryon definitions and return `None` where a figure is unknown, and the
+// list of known burns is empty (docs/design/emission.md, 5.4).
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -22,6 +25,7 @@ use neptune_consensus::block::block_header::BlockHeader;
 use neptune_consensus::block::block_header::BlockHeaderWithBlockHashWitness;
 use neptune_consensus::block::block_header::HeaderToBlockHashWitness;
 use neptune_consensus::block::block_kernel::BlockKernel;
+use neptune_consensus::block::emission;
 use neptune_consensus::block::mutator_set_update::MutatorSetCatchUp;
 use neptune_consensus::block::validity::knows_mutator_set::KnowsMutatorSetWitness;
 use neptune_consensus::block::validity::knows_mutator_set::sampled_leafs;
@@ -68,6 +72,7 @@ use crate::block_index::BlockFileLocation;
 use crate::block_index::BlockIndexKey;
 use crate::block_index::BlockIndexValue;
 use crate::block_index::BlockRecord;
+use crate::block_index::EmissionTotals;
 use crate::block_index::FileRecord;
 use crate::block_index::LastFileRecord;
 use crate::rusty_archival_block_mmr::RustyArchivalBlockMmr;
@@ -752,6 +757,17 @@ impl ArchivalState {
             vec![]
         };
 
+        // Baryon: keep the block's emission totals, in the same batch as its
+        // record. A block whose totals do not compute gets none.
+        if block_is_new && self.network.is_baryon_family() {
+            if let Some(totals) = self.emission_totals_of_new_block(block).await {
+                block_index_entries.push((
+                    BlockIndexKey::EmissionTotals(block.hash()),
+                    BlockIndexValue::EmissionTotals(totals),
+                ));
+            }
+        }
+
         // Mark block as tip, conditionally
         if is_canonical_tip {
             block_index_entries.push((
@@ -768,6 +784,49 @@ impl ArchivalState {
         self.block_index_db.batch_write(batch).await;
 
         Ok(())
+    }
+
+    /// Baryon: the emission totals of the block with this digest and its
+    /// ancestry: zero for the genesis block, which is never in the index;
+    /// otherwise what the block index keeps. `None` off the Baryon networks
+    /// and for a block whose totals the node did not keep.
+    pub async fn emission_totals(&self, block_digest: Digest) -> Option<EmissionTotals> {
+        if !self.network.is_baryon_family() {
+            return None;
+        }
+        if block_digest == self.genesis_block.hash() {
+            return Some(EmissionTotals::default());
+        }
+        self.block_index_db
+            .get(BlockIndexKey::EmissionTotals(block_digest))
+            .await
+            .and_then(|value| value.try_as_emission_totals())
+    }
+
+    /// Baryon: the emission totals of a block that is being stored, from its
+    /// parent's. `None`, with a warning, where the parent's totals are
+    /// missing or the block's figures do not compute. Reads one entry; walks
+    /// no ancestry.
+    async fn emission_totals_of_new_block(&self, block: &Block) -> Option<EmissionTotals> {
+        let parent_digest = block.header().prev_block_digest;
+        let Some(parent_totals) = self.emission_totals(parent_digest).await else {
+            warn!(
+                "No emission totals are kept for block {:x}, the parent of block {:x}; \
+                keeping none for the child.",
+                parent_digest,
+                block.hash()
+            );
+            return None;
+        };
+        let totals = emission::block_emission(&block.body().transaction_kernel)
+            .and_then(|block_emission| parent_totals.after(&block_emission));
+        if totals.is_none() {
+            warn!(
+                "The emission figures of block {:x} do not compute; keeping no totals for it.",
+                block.hash()
+            );
+        }
+        totals
     }
 
     /// Update all of archival state with a new block which is set as tip.
@@ -2305,7 +2364,39 @@ impl ArchivalState {
     ///     and not based on block heights.
     ///  3. We assume all known burns are accounted for, whereas there might be
     ///     more.
-    pub async fn circulating_supply(&self) -> NativeCurrencyAmount {
+    ///
+    /// Baryon: on the Baryon networks it is an estimate of the coins not
+    /// time-locked: `max(0, (M(h) - P_h) - L(h))`, where `M(h) - P_h` is what
+    /// coinbases claimed minus what blocks burned, and `L(h)` sums the
+    /// blocks' locked estimates over the last
+    /// [`emission::BARYON_LOCK_WINDOW_BLOCKS`] blocks, which assumes that
+    /// blocks came at the target interval (docs/design/emission.md, 5.4).
+    /// `None` where a figure is unknown: the tip's pool does not decode, or
+    /// the node keeps no totals for a block it needs.
+    pub async fn circulating_supply(&self) -> Option<NativeCurrencyAmount> {
+        if !self.network.is_baryon_family() {
+            return Some(self.upstream_circulating_supply().await);
+        }
+
+        let (tip_digest, tip_header) = self.tip_digest_and_header().await;
+        let status = emission::emission_status(self.network, &tip_header)?;
+        let locked = self
+            .locked_estimate(
+                tip_digest,
+                tip_header.height,
+                emission::BARYON_LOCK_WINDOW_BLOCKS,
+            )
+            .await?;
+        let circulating = status
+            .net_issued
+            .to_nau()
+            .checked_sub(locked.to_nau())?
+            .max(0);
+        Some(NativeCurrencyAmount::from_nau(circulating))
+    }
+
+    /// Upstream's circulating supply, on Neptune's networks.
+    async fn upstream_circulating_supply(&self) -> NativeCurrencyAmount {
         // Zero on the Baryon networks, which have neither.
         let premine_and_claims_pool = Block::premine_and_claims_pool_for(self.network);
 
@@ -2313,7 +2404,7 @@ impl ArchivalState {
         let mined_liquid = Block::mined_immediately_liquid_supply(block_height);
         let mined_released = Block::mined_timelocked_and_released_supply(block_height);
 
-        let burned = self.burned_supply().await;
+        let burned = self.upstream_burned_supply().await;
 
         debug!("premine and claims pool: {premine_and_claims_pool}");
         debug!("mined liquid: {mined_liquid}");
@@ -2334,14 +2425,27 @@ impl ArchivalState {
     ///  - all mined coins, liquid or time-locked, between genesis and the last nau.
     ///
     /// Also, the amounts of known burn events are taken into account.
-    pub async fn max_supply(&self) -> NativeCurrencyAmount {
+    ///
+    /// Baryon: on the Baryon networks it is the emission cap, everything the
+    /// halving schedule issues (docs/design/emission.md, 1.3 and 5.4).
+    pub async fn max_supply(&self) -> Option<NativeCurrencyAmount> {
+        if self.network.is_baryon_family() {
+            return Some(NativeCurrencyAmount::from_nau(
+                emission::BARYON_EMISSION_CAP_NAU,
+            ));
+        }
+        Some(self.upstream_max_supply().await)
+    }
+
+    /// Upstream's asymptotic supply, on Neptune's networks.
+    async fn upstream_max_supply(&self) -> NativeCurrencyAmount {
         // Zero on the Baryon networks, which have neither.
         let premine_and_claims_pool = Block::premine_and_claims_pool_for(self.network);
 
         let block_height = BlockHeight::from(BLOCKS_PER_GENERATION * 130);
         let mined = Block::mined_supply(block_height);
 
-        let burned = self.burned_supply().await;
+        let burned = self.upstream_burned_supply().await;
 
         debug!("premine and claims pool: {premine_and_claims_pool}");
         debug!("mined: {mined}");
@@ -2354,7 +2458,65 @@ impl ArchivalState {
 
     /// Compute the total amount of all coins burned, according to all known
     /// burn events.
-    pub async fn burned_supply(&self) -> NativeCurrencyAmount {
+    ///
+    /// Baryon: on the Baryon networks it is `D(h)`, the burns that consensus
+    /// counted out of the fees of every block up to the tip. Payments to the
+    /// burn lock script are not counted (docs/design/emission.md, 5.4).
+    /// `None` where the node keeps no totals for the tip.
+    pub async fn burned_supply(&self) -> Option<NativeCurrencyAmount> {
+        if !self.network.is_baryon_family() {
+            return Some(self.upstream_burned_supply().await);
+        }
+        let (tip_digest, _) = self.tip_digest_and_header().await;
+        self.emission_totals(tip_digest).await?.burned_amount()
+    }
+
+    /// Baryon: the digest and the header of the tip, without loading the
+    /// block from disk.
+    async fn tip_digest_and_header(&self) -> (Digest, BlockHeader) {
+        let tip_digest = self
+            .block_index_db
+            .get(BlockIndexKey::BlockTipDigest)
+            .await
+            .map_or_else(
+                || self.genesis_block().hash(),
+                |value| value.as_tip_digest(),
+            );
+        let tip_header = self
+            .get_block_header(tip_digest)
+            .await
+            .expect("Header must be known for tip.");
+        (tip_digest, tip_header)
+    }
+
+    /// Baryon: `L(h)`, the sum of the blocks' locked estimates over the last
+    /// `window` blocks up to the tip with this digest and height: the tip's
+    /// cumulative total minus that of the canonical block `window` blocks
+    /// below it, or the whole total if the chain is not longer than the
+    /// window. `None` where the node keeps no totals for either block.
+    async fn locked_estimate(
+        &self,
+        tip_digest: Digest,
+        tip_height: BlockHeight,
+        window: u64,
+    ) -> Option<NativeCurrencyAmount> {
+        let at_tip = self.emission_totals(tip_digest).await?.locked_estimate;
+        let below = match tip_height.value().checked_sub(window) {
+            None | Some(0) => 0,
+            Some(height) => {
+                let digest = self.archival_block_mmr.ammr().try_get_leaf(height).await?;
+                self.emission_totals(digest).await?.locked_estimate
+            }
+        };
+        EmissionTotals {
+            burned: 0,
+            locked_estimate: at_tip.checked_sub(below)?,
+        }
+        .locked_estimate_amount()
+    }
+
+    /// Upstream's burned supply, from the list of known burns.
+    async fn upstream_burned_supply(&self) -> NativeCurrencyAmount {
         let mut burned = NativeCurrencyAmount::zero();
         for utxo in self.authentic_burns().await {
             burned += utxo.get_native_currency_amount();
@@ -2369,7 +2531,7 @@ impl ArchivalState {
     pub(crate) async fn authentic_burns(&self) -> Vec<Utxo> {
         let mut authentic_burns = vec![];
 
-        let known_burns = Self::known_burns();
+        let known_burns = Self::known_burns(self.network);
 
         debug!("Validating {} known burns.", known_burns.len());
 
@@ -2380,7 +2542,7 @@ impl ArchivalState {
             lock_script_hash,
             sender_randomness,
             receiver_digest,
-        ) in Self::known_burns()
+        ) in known_burns
         {
             // Verify that lock script hash is that of burn lock script or that
             // receiver digest is all-zeros (either suffices).
@@ -2488,7 +2650,13 @@ impl ArchivalState {
     ///
     /// Note that this list is not definite since, in theory, a deep
     /// reorganization could undo these burns.
-    pub(crate) fn known_burns() -> Vec<(
+    ///
+    /// Baryon: the list is of Neptune's main network; it is empty on the
+    /// Baryon networks, whose burns consensus counts (docs/design/emission.md,
+    /// 5.4).
+    pub(crate) fn known_burns(
+        network: Network,
+    ) -> Vec<(
         BlockHeight,
         usize,
         NativeCurrencyAmount,
@@ -2496,6 +2664,9 @@ impl ArchivalState {
         Digest,
         Digest,
     )> {
+        if network.is_baryon_family() {
+            return vec![];
+        }
         vec![
             (
                 BlockHeight::from(16452),
@@ -2979,8 +3150,13 @@ mod tests {
 
     #[test]
     fn can_produce_list_of_known_burns() {
-        let burns = ArchivalState::known_burns(); // no crash
+        let burns = ArchivalState::known_burns(Network::Main); // no crash
         assert!(!burns.is_empty());
+
+        // Baryon: consensus counts the burns; there is no list.
+        for network in [Network::Baryon, Network::BaryonTestnetMock] {
+            assert!(ArchivalState::known_burns(network).is_empty(), "{network}");
+        }
     }
 
     #[traced_test]
@@ -5820,6 +5996,341 @@ mod tests {
                     .await
                     .unwrap()
             )
+        }
+    }
+
+    /// Baryon (docs/design/emission.md, 5.4): the emission totals that the
+    /// block index keeps, and the supply figures that follow from them.
+    mod emission_totals {
+        use neptune_consensus::block::emission;
+        use neptune_consensus::block::emission::BARYON_EMISSION_CAP_NAU;
+        use neptune_consensus::transaction::utxo::Utxo;
+        use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
+        use neptune_wallet::mock_block::make_mock_block_with_puts_and_guesser_preimage_and_guesser_fraction;
+        use num_traits::Zero;
+
+        use super::*;
+        use crate::block_index::BlockIndexValue;
+        use crate::block_index::EmissionTotals;
+
+        const NETWORK: Network = Network::BaryonTestnetMock;
+
+        fn nau(nau: i128) -> NativeCurrencyAmount {
+            NativeCurrencyAmount::from_nau(nau)
+        }
+
+        /// A block that burns: announcements of 2,000 words, the mock fee of
+        /// one coin and no coinbase.
+        fn burning_block(parent: &Block) -> Block {
+            invalid_empty_block_with_announcements(
+                parent,
+                NETWORK,
+                vec![Announcement::new(vec![bfe!(1); 2_000])],
+            )
+        }
+
+        /// A block whose composer claims its coinbase and gives the guesser
+        /// this fraction of it, within the free weight.
+        fn claiming_block(parent: &Block, guesser_fraction: f64, seed: u64) -> Block {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let key = WalletEntropy::new_pseudorandom(rng.random())
+                .nth_generation_spending_key_for_tests(0);
+            make_mock_block_with_puts_and_guesser_preimage_and_guesser_fraction(
+                parent,
+                vec![],
+                vec![],
+                None,
+                key,
+                rng.random(),
+                (guesser_fraction, key.to_address().into()),
+                NETWORK,
+            )
+            .0
+        }
+
+        /// A block's burn, claim and locked estimate, recomputed here from
+        /// its public fields.
+        fn figures(block: &Block) -> (i128, i128, i128) {
+            let kernel = &block.body().transaction_kernel;
+            let burn = emission::block_burn(kernel).unwrap().to_nau();
+            let fee = kernel.fee.to_nau();
+            let claim = kernel.coinbase.map_or(0, |coinbase| coinbase.to_nau());
+            let locked = (fee - burn) / 2 + (claim - fee).max(0) / 2;
+            (burn, claim, locked)
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn totals_follow_the_chain_and_give_the_supply_figures() {
+            let mut archive = make_test_archival_state(NETWORK, false).await;
+            let cap = nau(BARYON_EMISSION_CAP_NAU);
+            let zero = NativeCurrencyAmount::zero();
+
+            assert_eq!(Some(zero), archive.burned_supply().await);
+            assert_eq!(Some(cap), archive.max_supply().await);
+            assert_eq!(Some(zero), archive.circulating_supply().await);
+
+            let mut parent = archive.genesis_block().clone();
+            let (mut burned, mut claimed, mut locked) = (0_i128, 0_i128, 0_i128);
+            let mut saw_a_burn = false;
+            for step in 0..9_usize {
+                let block = match step % 3 {
+                    0 => burning_block(&parent),
+                    1 => claiming_block(&parent, [0.0, 0.5, 1.0][step / 3], step as u64),
+                    _ => invalid_empty_block(&parent, NETWORK),
+                };
+                archive.set_new_tip(&block).await.unwrap();
+
+                let (burn, claim, block_locked) = figures(&block);
+                saw_a_burn |= burn > 0;
+                burned += burn;
+                claimed += claim;
+                locked += block_locked;
+
+                assert_eq!(
+                    Some(EmissionTotals {
+                        burned: u128::try_from(burned).unwrap(),
+                        locked_estimate: u128::try_from(locked).unwrap(),
+                    }),
+                    archive.emission_totals(block.hash()).await,
+                    "step {step}"
+                );
+                assert_eq!(Some(nau(burned)), archive.burned_supply().await);
+                assert_eq!(Some(cap), archive.max_supply().await);
+
+                // What the coinbases claimed is what the schedule issued
+                // minus the pool, plus what blocks burned.
+                let status = emission::emission_status(NETWORK, block.header()).unwrap();
+                assert_eq!(claimed, status.net_issued.to_nau() + burned, "step {step}");
+
+                // The whole chain lies within the lock window.
+                let circulating = (status.net_issued.to_nau() - locked).max(0);
+                assert_eq!(
+                    Some(nau(circulating)),
+                    archive.circulating_supply().await,
+                    "step {step}"
+                );
+                parent = block;
+            }
+            assert!(saw_a_burn);
+            assert!(claimed > 0);
+        }
+
+        /// A chain whose coinbases claim nothing: what was burned exceeds
+        /// what was claimed, and the circulating figure stays at zero.
+        #[apply(shared_tokio_runtime)]
+        async fn an_unclaimed_chain_circulates_nothing() {
+            let mut archive = make_test_archival_state(NETWORK, false).await;
+            let mut parent = archive.genesis_block().clone();
+            for _ in 0..3 {
+                let block = burning_block(&parent);
+                archive.set_new_tip(&block).await.unwrap();
+                parent = block;
+            }
+            let status = emission::emission_status(NETWORK, parent.header()).unwrap();
+            assert!(status.net_issued.is_negative());
+            assert_eq!(
+                Some(NativeCurrencyAmount::zero()),
+                archive.circulating_supply().await
+            );
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn the_lock_window_counts_the_last_blocks_of_the_canonical_chain() {
+            let mut archive = make_test_archival_state(NETWORK, false).await;
+            let genesis = archive.genesis_block().clone();
+
+            // Five blocks, which lock very different amounts.
+            let mut chain_a: Vec<Block> = vec![];
+            for step in 0..5_usize {
+                let parent = chain_a.last().unwrap_or(&genesis);
+                let block = match step {
+                    0 | 2 | 4 => claiming_block(parent, 0.5, 30 + step as u64),
+                    1 => invalid_empty_block(parent, NETWORK),
+                    _ => burning_block(parent),
+                };
+                archive.set_new_tip(&block).await.unwrap();
+                chain_a.push(block);
+            }
+            let l: Vec<i128> = chain_a.iter().map(|block| figures(block).2).collect();
+
+            // A window of three blocks, at heights 2, 3 and 4.
+            for (index, expected) in [
+                (1, l[0] + l[1]),
+                (2, l[0] + l[1] + l[2]),
+                (3, l[1] + l[2] + l[3]),
+            ] {
+                let block = &chain_a[index];
+                assert_eq!(
+                    Some(nau(expected)),
+                    archive
+                        .locked_estimate(block.hash(), block.header().height, 3)
+                        .await,
+                    "height {}",
+                    block.header().height
+                );
+            }
+
+            // A branch from block 1 overtakes; at its tip, height 6, the
+            // window starts above the branch's own block 3.
+            let mut chain_b: Vec<Block> = vec![];
+            for step in 0..5_usize {
+                let parent = chain_b.last().unwrap_or(&chain_a[0]);
+                let block = match step {
+                    0 | 1 => burning_block(parent),
+                    2 => invalid_empty_block(parent, NETWORK),
+                    _ => claiming_block(parent, 0.25, 40 + step as u64),
+                };
+                archive.set_new_tip(&block).await.unwrap();
+                chain_b.push(block);
+            }
+            let lb: Vec<i128> = chain_b.iter().map(|block| figures(block).2).collect();
+            let tip = chain_b.last().unwrap();
+            assert_eq!(6, tip.header().height.value());
+            assert_eq!(
+                Some(nau(lb[2] + lb[3] + lb[4])),
+                archive
+                    .locked_estimate(tip.hash(), tip.header().height, 3)
+                    .await
+            );
+
+            // The abandoned branch keeps its totals.
+            assert_eq!(
+                Some(u128::try_from(l.iter().sum::<i128>()).unwrap()),
+                archive
+                    .emission_totals(chain_a[4].hash())
+                    .await
+                    .map(|totals| totals.locked_estimate)
+            );
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn missing_or_overflowing_totals_are_unknown_not_zero() {
+            let mut archive = make_test_archival_state(NETWORK, false).await;
+            let cap = nau(BARYON_EMISSION_CAP_NAU);
+            let block1 = burning_block(archive.genesis_block());
+            archive.set_new_tip(&block1).await.unwrap();
+            assert!(archive.emission_totals(block1.hash()).await.is_some());
+
+            // Without block 1's totals, the tip's figures are unknown, and
+            // its child gets no totals; nothing panics.
+            archive
+                .block_index_db
+                .delete(BlockIndexKey::EmissionTotals(block1.hash()))
+                .await;
+            assert_eq!(None, archive.burned_supply().await);
+            assert_eq!(None, archive.circulating_supply().await);
+            assert_eq!(Some(cap), archive.max_supply().await);
+            let block2 = burning_block(&block1);
+            archive.set_new_tip(&block2).await.unwrap();
+            assert_eq!(None, archive.emission_totals(block2.hash()).await);
+            assert_eq!(None, archive.burned_supply().await);
+
+            // Totals that the next burn would overflow: the child gets none,
+            // and a total above the largest amount is unknown.
+            let full = EmissionTotals {
+                burned: u128::MAX,
+                locked_estimate: 0,
+            };
+            archive
+                .block_index_db
+                .put(
+                    BlockIndexKey::EmissionTotals(block2.hash()),
+                    BlockIndexValue::EmissionTotals(full),
+                )
+                .await;
+            assert_eq!(None, archive.burned_supply().await);
+            let block3 = burning_block(&block2);
+            archive.set_new_tip(&block3).await.unwrap();
+            assert_eq!(None, archive.emission_totals(block3.hash()).await);
+        }
+
+        /// The locked estimate against what blocks lock: the composer's
+        /// outputs and the guesser's output that are time-locked. The estimate
+        /// is a lower bound, and for blocks without user fees it misses at
+        /// most the rounding of the halves (docs/design/emission.md, 5.4).
+        #[test]
+        fn the_locked_estimate_matches_what_blocks_lock() {
+            let genesis = Block::genesis(NETWORK);
+            let mut cases: Vec<(Block, Vec<Utxo>)> = vec![];
+            for (seed, guesser_fraction) in [(60, 0.0), (61, 0.5), (62, 1.0), (63, 0.3)] {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let key = WalletEntropy::new_pseudorandom(rng.random())
+                    .nth_generation_spending_key_for_tests(0);
+                let (block, composer_utxos) =
+                    make_mock_block_with_puts_and_guesser_preimage_and_guesser_fraction(
+                        &genesis,
+                        vec![],
+                        vec![],
+                        None,
+                        key,
+                        rng.random(),
+                        (guesser_fraction, key.to_address().into()),
+                        NETWORK,
+                    );
+                let composer = composer_utxos.into_iter().map(|utxo| utxo.utxo).collect();
+                cases.push((block, composer));
+            }
+
+            // A block that burns and has no coinbase: only the guesser locks.
+            cases.push((burning_block(&genesis), vec![]));
+
+            for (block, composer) in cases {
+                let mined_at = block.header().timestamp;
+                let locked = |utxos: &[Utxo]| -> i128 {
+                    utxos
+                        .iter()
+                        .filter(|utxo| utxo.release_date().is_some_and(|date| date > mined_at))
+                        .map(|utxo| utxo.get_native_currency_amount().to_nau())
+                        .sum()
+                };
+                let guesser = block.kernel.guesser_fee_utxos(NETWORK).unwrap();
+                let actual = locked(&composer) + locked(&guesser);
+                let estimate = emission::block_emission(&block.body().transaction_kernel)
+                    .unwrap()
+                    .locked_estimate
+                    .to_nau();
+                let claim = block.coinbase_amount().to_nau();
+                assert!(
+                    estimate <= actual,
+                    "estimate {estimate} above what is locked, {actual}, claim {claim}"
+                );
+                assert!(
+                    actual - estimate <= 2,
+                    "estimate {estimate} misses more than rounding of {actual}, claim {claim}"
+                );
+                if claim > 0 {
+                    // Half of the coinbase is locked, whoever receives it.
+                    assert!(
+                        (actual - claim / 2).abs() <= 2,
+                        "claim {claim}, locked {actual}"
+                    );
+                }
+            }
+        }
+
+        #[apply(shared_tokio_runtime)]
+        async fn no_totals_off_the_baryon_networks() {
+            let network = Network::Main;
+            let mut archive = make_test_archival_state(network, false).await;
+            let block1 = invalid_empty_block(archive.genesis_block(), network);
+            archive.set_new_tip(&block1).await.unwrap();
+            assert!(
+                archive
+                    .block_index_db
+                    .get(BlockIndexKey::EmissionTotals(block1.hash()))
+                    .await
+                    .is_none()
+            );
+            assert_eq!(None, archive.emission_totals(block1.hash()).await);
+            assert_eq!(
+                None,
+                archive
+                    .emission_totals(archive.genesis_block().hash())
+                    .await
+            );
+            assert!(archive.max_supply().await.is_some());
+            assert!(archive.burned_supply().await.is_some());
+            assert!(archive.circulating_supply().await.is_some());
         }
     }
 }

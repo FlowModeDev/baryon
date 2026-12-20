@@ -1,6 +1,12 @@
+// Modified by the Baryon project, 2026: on the Baryon test network, whose
+// proofs are mocked, the proving capability's estimate is SingleProof;
+// `--ephemeral-peer-data`, `--no-bootstrap` and `--evict-for-newcomers` are
+// refused off the Baryon networks.
+
 pub mod multiaddr;
 
 use neptune_consensus::proof_abstractions::tx_proving_capability::TxProvingCapability;
+use neptune_primitives::network::Network;
 use num_traits::Zero;
 use sysinfo::System;
 
@@ -16,6 +22,18 @@ pub(crate) enum CliArgsParseError {
 
     #[error("If composition is selected, proving capability must be single proof")]
     ComposerMustBeSingleProofCapable,
+
+    /// Baryon: the flag is for the Baryon networks only.
+    #[error("--ephemeral-peer-data is for the Baryon networks only, not for {0}")]
+    EphemeralPeerDataOffBaryon(Network),
+
+    /// Baryon: the flag is for the Baryon networks only.
+    #[error("--no-bootstrap is for the Baryon networks only, not for {0}")]
+    NoBootstrapOffBaryon(Network),
+
+    /// Baryon: the flag is for the Baryon networks only.
+    #[error("--evict-for-newcomers is for the Baryon networks only, not for {0}")]
+    EvictForNewcomersOffBaryon(Network),
 }
 
 impl Args {
@@ -24,6 +42,12 @@ impl Args {
     ) -> Result<TxProvingCapability, CliArgsParseError> {
         let proving_capability = match self.tx_proving_capability {
             Some(cap) => cap,
+            // Baryon: on the test network, whose proofs are mocked, a
+            // SingleProof costs nothing. The hardware estimate would give a
+            // small machine PrimitiveWitness, which cannot be shared, and a
+            // larger one ProofCollection, which shows its inputs' script
+            // hashes and which no default composer includes.
+            None if self.network == Network::BaryonTestnetMock => TxProvingCapability::SingleProof,
             None => Self::estimate_proving_capability(),
         };
 

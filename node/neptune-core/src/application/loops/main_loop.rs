@@ -3,7 +3,10 @@
 // has its work checked before it becomes the tip; the block subsidy takes the
 // network (docs/design/emission.md, 1.4); a block proposal's notification
 // carries the guesser's reward, the fee minus the burn on the Baryon networks
-// (docs/design/emission.md, 2.3).
+// (docs/design/emission.md, 2.3); a node that cannot raise its own
+// transaction's proof keeps the transaction and warns instead of panicking;
+// the legacy listener is optional, and the Baryon networks have none
+// (docs/design/test-network.md).
 
 pub(crate) mod network_event_handler;
 pub mod proof_upgrader;
@@ -124,10 +127,24 @@ impl MainToMinerChannel {
     }
 }
 
+/// Baryon: accept a connection on the legacy listener if there is one;
+/// without one, never (docs/design/test-network.md). A precondition of
+/// `select!` would still evaluate its future, hence a future that waits
+/// forever.
+async fn accept_legacy(
+    listener: Option<&TcpListener>,
+) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// MainLoop is the immutable part of the input for the main loop function
 #[derive(Debug)]
 pub struct MainLoopHandler {
-    incoming_peer_listener: TcpListener,
+    /// Baryon: `None` on the Baryon networks, which have no legacy listener.
+    incoming_peer_listener: Option<TcpListener>,
     global_state_lock: GlobalStateLock,
 
     // note: broadcast::Sender::send() does not block
@@ -188,7 +205,7 @@ impl MainLoopHandler {
     // todo: find a way to avoid triggering lint
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
-        incoming_peer_listener: TcpListener,
+        incoming_peer_listener: Option<TcpListener>,
         global_state_lock: GlobalStateLock,
         main_to_peer_broadcast_tx: broadcast::Sender<MainToPeerTask>,
         peer_task_to_main_tx: mpsc::Sender<PeerTaskToMain>,
@@ -1362,7 +1379,7 @@ impl MainLoopHandler {
                 }
 
                 // Handle incoming connections from peer
-                Ok((stream, peer_address)) = self.incoming_peer_listener.accept() => {
+                Ok((stream, peer_address)) = accept_legacy(self.incoming_peer_listener.as_ref()) => {
                     let ip = peer_address.ip();
                     if !precheck_incoming_connection_is_allowed(self.global_state_lock.cli(), ip) {
                         continue;
@@ -1546,8 +1563,17 @@ impl MainLoopHandler {
             let vm_job_queue = vm_job_queue();
 
             let proving_capability = self.global_state_lock.cli().proving_capability();
-            let upgrade_job =
-                UpgradeJob::from_primitive_witness(proving_capability, primitive_witness);
+            let Some(upgrade_job) =
+                UpgradeJob::from_primitive_witness(proving_capability, primitive_witness)
+            else {
+                // Baryon: upstream panics here, which stops the node.
+                warn!(
+                    "This node's proving capability, {proving_capability}, cannot raise its \
+                    own transaction to a proof that peers accept, so the transaction is not \
+                    broadcast. Restart the node with --tx-proving-capability=singleproof."
+                );
+                return;
+            };
 
             // handle_upgrade() broadcasts to peers on success.
             let global_state_lock_clone = self.global_state_lock.clone();
@@ -2431,7 +2457,7 @@ mod tests {
                 .insert(peer_id, get_dummy_peer_incoming(peer_address));
         }
 
-        let incoming_peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let incoming_peer_listener = Some(TcpListener::bind("127.0.0.1:0").await.unwrap());
 
         let (main_to_miner_tx, main_to_miner_rx) =
             mpsc::channel::<MainToMiner>(MINER_CHANNEL_CAPACITY);

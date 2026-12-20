@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the test gives `send` its fee, which
+// is now optional (public test network, default fee).
+
 mod common;
 
 use std::time::Duration;
@@ -94,7 +97,7 @@ async fn send(
         .send(
             vec![(address, NativeCurrencyAmount::coins_from_str(amount)?)],
             Default::default(),
-            NativeCurrencyAmount::coins_from_str("0.5")?,
+            Some(NativeCurrencyAmount::coins_from_str("0.5")?),
             Timestamp::now(),
             true,
         )

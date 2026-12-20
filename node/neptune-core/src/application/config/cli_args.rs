@@ -1,5 +1,14 @@
 // Modified by the Baryon project, 2026: default network is
-// baryon-testnet-mock.
+// baryon-testnet-mock; on that network ProofCollection-backed transactions are
+// not relayed, and a composer merges up to 20 mempool transactions by default;
+// the help of `--accept-consolidation-lustrations` says that it has no effect
+// on the Baryon networks, which have no lustration (docs/design/emission.md,
+// 5.3); the Baryon networks have no legacy listen port, and the address the
+// node reports for its peers there is its libp2p TCP one
+// (docs/design/test-network.md); `--ephemeral-peer-data`, for the Baryon
+// networks only, keeps peer data in memory; `--no-bootstrap` and
+// `--evict-for-newcomers`, for the Baryon networks only; the version of a
+// rehearsal build says so.
 
 // The parser that clap derives for `Args` has a large stack frame in
 // unoptimized builds. An `allow` on the struct does not reach the derived code.
@@ -46,9 +55,24 @@ use crate::state::mining::block_proposal::BlockProposalRejectError;
 
 const MAX_NUM_INPUTS_FOR_PC_BACKED_TXS: u64 = 200;
 
+/// Baryon: the default number of mempool transactions a composer merges on
+/// the test network, whose proofs are mocked, so that a block takes many
+/// payments, not one.
+pub(crate) const BARYON_TEST_NETWORK_COMPOSE_MERGERS: usize = 20;
+
+/// Baryon: the version that `--version` prints. A rehearsal build, made with
+/// the cargo feature `rehearsal-genesis`, says so, for the release gate in
+/// tools/release/make-tarball.sh; any other build prints the package version
+/// alone, as upstream does.
+const VERSION: &str = if neptune_primitives::network::REHEARSAL_GENESIS {
+    concat!(env!("CARGO_PKG_VERSION"), " (rehearsal genesis)")
+} else {
+    env!("CARGO_PKG_VERSION")
+};
+
 /// The `neptune-core` command-line program starts a Neptune node.
 #[derive(Parser, Debug, Clone)]
-#[clap(author, version, about)]
+#[clap(author, version = VERSION, about)]
 pub struct Args {
     /// The data directory that contains the wallet and blockchain state
     ///
@@ -225,7 +249,8 @@ pub struct Args {
     pub(crate) auto_consolidate: Option<Option<String>>,
 
     /// Whether or not to accept that the consolidation transactions generate
-    /// lustrations, which is the public revelation of the input UTXOs.
+    /// lustrations, which is the public revelation of the input UTXOs. No
+    /// effect on the Baryon networks, which have no lustration.
     ///
     /// The consensus rules may require the inputs to be lustrated, since this
     /// acts as a transparency gateway ensuring that the historically printed
@@ -349,8 +374,12 @@ pub struct Args {
     ///
     /// Increasing this beyond the default value of 1 will slow down
     /// composition.
-    #[clap(long, default_value = "1")]
-    pub(crate) max_num_compose_mergers: NonZero<usize>,
+    ///
+    /// Baryon: on the test network, whose proofs are mocked, a merge costs
+    /// nothing and the default is 20. Read it through
+    /// [`Self::compose_mergers`].
+    #[clap(long)]
+    pub(crate) max_num_compose_mergers: Option<NonZero<usize>>,
 
     /// When composing, the minimum fee a transaction must pay for each leaf
     /// proof its inputs add to the block's SWBF update tree. Inputs below the
@@ -473,6 +502,8 @@ pub struct Args {
     pub(crate) max_mempool_size: ByteSize,
 
     /// Port on which to listen for standard (AKA. legacy) TCP peer connections.
+    ///
+    /// Not used on the Baryon networks, which have no legacy listener.
     #[clap(long, default_value = "9798", value_name = "PORT")]
     pub peer_port: u16,
 
@@ -569,6 +600,49 @@ pub struct Args {
     /// Generate a fresh identity for this session only.
     #[clap(long)]
     pub(crate) incognito: bool,
+
+    /// Keep peer data in memory only. For the Baryon networks.
+    ///
+    /// The address book, the black list and the standings of peers by IP
+    /// address stay in memory and are lost when the node stops. Nothing is
+    /// written to `network/address-book.json`, `network/blacklist.json` or
+    /// `databases/banned_ips` in the data directory. Only negative standings
+    /// are kept, for 48 hours after their last punishment and at most 10,000
+    /// of them, so a peer in good standing starts again at 0 when it returns.
+    ///
+    /// The node refuses to start while any of these is in its data
+    /// directory; remove them, then start it again. Its log shows errors
+    /// only unless `RUST_LOG` asks for more, since other lines name peers'
+    /// addresses. Refused on upstream's networks.
+    #[clap(long)]
+    pub ephemeral_peer_data: bool,
+
+    /// Dial no bootstrap entry built into this release. For the Baryon
+    /// networks.
+    ///
+    /// The node neither dials the bootstrap entries of its network nor keeps
+    /// returning to them. `--peer` entries and the peers in its address book
+    /// are dialed as without the flag, and peer discovery goes on. For test
+    /// runs that must not reach the public test network's seed. Refused on
+    /// upstream's networks.
+    #[clap(long)]
+    pub(crate) no_bootstrap: bool,
+
+    /// Make room for a newcomer when every peer slot is taken. For the Baryon
+    /// networks, and meant for a seed node.
+    ///
+    /// When a new peer connects to a node that runs its maximum number of
+    /// peers, the node disconnects the longest-connected peer among those
+    /// that connected to it directly from the address prefix (/24 for IPv4,
+    /// /64 for IPv6) that holds the most peer slots, and admits the newcomer
+    /// in its place. It does so only when the newcomer's prefix, with the
+    /// newcomer, would then hold fewer peers than that prefix holds without
+    /// the peer it loses, at most once every 10 seconds, and for newcomers of
+    /// one prefix at most once every 10 minutes. A `--peer` entry or a
+    /// bootstrap entry is never disconnected for a newcomer. Refused on
+    /// upstream's networks.
+    #[clap(long)]
+    pub(crate) evict_for_newcomers: bool,
 
     /// Generate a new identity to use going forward.
     ///
@@ -876,6 +950,21 @@ impl Args {
     /// - If this method is ever called more than once on the same object.
     pub(crate) fn second_parse(&mut self) -> Result<(), CliArgsParseError> {
         let network = self.network;
+
+        // Baryon: upstream's networks keep their peer data on disk.
+        if self.ephemeral_peer_data && !network.is_baryon_family() {
+            return Err(CliArgsParseError::EphemeralPeerDataOffBaryon(network));
+        }
+
+        // Baryon: upstream's networks keep their bootstrap lists and their
+        // admission of peers.
+        if self.no_bootstrap && !network.is_baryon_family() {
+            return Err(CliArgsParseError::NoBootstrapOffBaryon(network));
+        }
+        if self.evict_for_newcomers && !network.is_baryon_family() {
+            return Err(CliArgsParseError::EvictForNewcomersOffBaryon(network));
+        }
+
         let auto_consolidate = AutoConsolidationSettings::parse(
             &self.auto_consolidate,
             self.num_consolidation_inputs,
@@ -919,12 +1008,34 @@ impl Args {
 
     /// Return the port that peer can connect on. None if incoming connections
     /// are disallowed.
+    ///
+    /// Baryon: the legacy port. None on the Baryon networks, which have no
+    /// legacy listener; peers connect there over libp2p only
+    /// (docs/design/test-network.md).
     pub(crate) fn own_listen_port(&self) -> Option<u16> {
-        if self.disallow_all_incoming_peer_connections() {
+        if self.network.is_baryon_family() || self.disallow_all_incoming_peer_connections() {
             None
         } else {
             Some(self.peer_port)
         }
+    }
+
+    /// The address that the node reports for its peers to connect on: the
+    /// legacy listen address. None if incoming connections are disallowed.
+    ///
+    /// Baryon: on the Baryon networks, which have no legacy listener, the
+    /// libp2p TCP address (docs/design/test-network.md).
+    pub(crate) fn own_listen_address_for_peers(&self) -> Option<SocketAddr> {
+        if self.network.is_baryon_family() {
+            return if self.disallow_all_incoming_peer_connections() {
+                None
+            } else {
+                Some(SocketAddr::new(self.peer_listen_addr, self.tcp_port))
+            };
+        }
+
+        self.own_listen_port()
+            .map(|port| SocketAddr::new(self.peer_listen_addr, port))
     }
 
     /// Whether to engage in mining (composing or guessing or both)
@@ -948,6 +1059,18 @@ impl Args {
     pub fn archival_mutator_set_work(&self) -> u8 {
         let default = if self.network.use_mock_proof() { 0 } else { 26 };
         self.archival_mutator_set_work.unwrap_or(default)
+    }
+
+    /// The most mempool transactions a composer merges into a proposal: the
+    /// flag, or 1. Baryon: 20 on the test network, whose merges cost nothing,
+    /// so that a block takes many payments, not one.
+    pub(crate) fn compose_mergers(&self) -> usize {
+        let default = if self.network == Network::BaryonTestnetMock {
+            BARYON_TEST_NETWORK_COMPOSE_MERGERS
+        } else {
+            1
+        };
+        self.max_num_compose_mergers.map_or(default, NonZero::get)
     }
 
     /// Get the proving capability CLI argument or estimate it if it is not set.
@@ -1047,6 +1170,15 @@ impl Args {
         proof_quality: TransactionProofQuality,
     ) -> bool {
         match proof_quality {
+            // Baryon: on the test network, whose proofs are mocked, every node
+            // makes a SingleProof at no cost, and a ProofCollection shows its
+            // inputs' lock- and type-script hashes to every peer that relays
+            // it, so it is not relayed there.
+            TransactionProofQuality::ProofCollection
+                if self.network == Network::BaryonTestnetMock =>
+            {
+                false
+            }
             TransactionProofQuality::ProofCollection => {
                 if num_inputs > MAX_NUM_INPUTS_FOR_PC_BACKED_TXS {
                     return false;
@@ -1288,7 +1420,22 @@ mod tests {
             IpAddr::from(Ipv6Addr::UNSPECIFIED),
             default_args.peer_listen_addr
         );
-        assert_eq!(1, default_args.max_num_compose_mergers.get());
+        assert_eq!(None, default_args.max_num_compose_mergers);
+        // Baryon: 20 on the test network, 1 elsewhere, and the flag wins.
+        assert_eq!(
+            BARYON_TEST_NETWORK_COMPOSE_MERGERS,
+            default_args.compose_mergers()
+        );
+        assert_eq!(
+            1,
+            Args::default_with_network(Network::Main).compose_mergers()
+        );
+        assert_eq!(
+            3,
+            Args::try_parse_from(["neptune-core", "--max-num-compose-mergers", "3"])
+                .unwrap()
+                .compose_mergers()
+        );
         assert_eq!(
             NativeCurrencyAmount::coins_from_str("0.2").unwrap(),
             default_args.min_fee_per_swbf_leaf
@@ -1298,6 +1445,66 @@ mod tests {
             default_args.min_fee_per_recomposition
         );
         assert_eq!(TxUpgradeFilter::match_all(), default_args.tx_upgrade_filter);
+    }
+
+    /// Baryon: the Baryon networks have no legacy listen port; upstream's
+    /// networks keep theirs (docs/design/test-network.md).
+    #[test]
+    fn baryon_networks_have_no_legacy_listen_port() {
+        for network in [Network::Baryon, Network::BaryonTestnetMock] {
+            assert_eq!(None, Args::default_with_network(network).own_listen_port());
+        }
+        for network in [
+            Network::Main,
+            Network::TestnetMock,
+            Network::RegTest,
+            Network::Testnet(0),
+        ] {
+            assert_eq!(
+                Some(9798),
+                Args::default_with_network(network).own_listen_port()
+            );
+        }
+
+        // The field keeps its default either way.
+        assert_eq!(9798, Args::default().peer_port);
+    }
+
+    /// Baryon: the node reports its libp2p TCP address for peers on the
+    /// Baryon networks, and the legacy one elsewhere; none where incoming
+    /// connections are disallowed.
+    #[test]
+    fn own_listen_address_for_peers_names_a_port_that_listens() {
+        let unspecified = IpAddr::from(Ipv6Addr::UNSPECIFIED);
+        assert_eq!(
+            Some(SocketAddr::new(unspecified, 9801)),
+            Args::default_with_network(Network::BaryonTestnetMock).own_listen_address_for_peers()
+        );
+        assert_eq!(
+            Some(SocketAddr::new(unspecified, 9798)),
+            Args::default_with_network(Network::Main).own_listen_address_for_peers()
+        );
+        for network in [Network::BaryonTestnetMock, Network::Main] {
+            let no_incoming = Args {
+                no_incoming: true,
+                ..Args::default_with_network(network)
+            };
+            assert_eq!(
+                None,
+                no_incoming.own_listen_address_for_peers(),
+                "{network}"
+            );
+            let no_peers = Args {
+                max_num_peers: 0,
+                ..Args::default_with_network(network)
+            };
+            assert_eq!(None, no_peers.own_listen_address_for_peers(), "{network}");
+            let restricted = Args {
+                restrict_peers_to_list: true,
+                ..Args::default_with_network(network)
+            };
+            assert_eq!(None, restricted.own_listen_address_for_peers(), "{network}");
+        }
     }
 
     #[test]
@@ -1331,9 +1538,58 @@ mod tests {
         assert_eq!(Args::default().network, Network::BaryonTestnetMock);
     }
 
+    /// Baryon: on the test network, whose proofs are mocked, a node without
+    /// a proving flag makes SingleProofs, and so may compose without one; an
+    /// explicit flag is kept. Elsewhere the estimate is upstream's.
+    #[test]
+    fn baryon_test_network_estimates_single_proof() {
+        let plain = Args::default_with_network(Network::BaryonTestnetMock);
+        assert_eq!(
+            Ok(TxProvingCapability::SingleProof),
+            plain.derive_proving_capability()
+        );
+        let composer = Args {
+            compose: true,
+            ..Args::default_with_network(Network::BaryonTestnetMock)
+        };
+        assert_eq!(
+            Ok(TxProvingCapability::SingleProof),
+            composer.derive_proving_capability()
+        );
+        let explicit = Args {
+            tx_proving_capability: Some(TxProvingCapability::ProofCollection),
+            ..Args::default_with_network(Network::BaryonTestnetMock)
+        };
+        assert_eq!(
+            Ok(TxProvingCapability::ProofCollection),
+            explicit.derive_proving_capability()
+        );
+        assert!(Args::default_with_network(Network::Main)
+            .derive_proving_capability()
+            .is_ok());
+    }
+
+    /// Baryon: on the test network ProofCollection-backed transactions are not
+    /// relayed, whatever their fee; SingleProof-backed ones are.
+    #[test]
+    fn baryon_test_network_relays_no_proof_collections() {
+        let cli = Args::default_with_network(Network::BaryonTestnetMock);
+        assert!(!cli.relay_transaction(
+            1,
+            NativeCurrencyAmount::coins(1000),
+            TransactionProofQuality::ProofCollection
+        ));
+        assert!(cli.relay_transaction(
+            1,
+            NativeCurrencyAmount::coins(1),
+            TransactionProofQuality::SingleProof
+        ));
+    }
+
     #[test]
     fn relay_transaction_unit_test() {
-        let cli = Args::default();
+        // Baryon: upstream's rule, on an upstream network.
+        let cli = Args::default_with_network(Network::Main);
         assert!(
             !cli.relay_transaction(
                 1,
@@ -1449,5 +1705,97 @@ mod tests {
         cli.second_parse().unwrap();
 
         assert_eq!(devnet_address, cli.mining_address().unwrap());
+    }
+
+    /// Baryon: `--ephemeral-peer-data` is off by default, refused on
+    /// upstream's networks and accepted on the Baryon test network.
+    #[test]
+    fn ephemeral_peer_data_is_for_the_baryon_networks_only() {
+        assert!(!Args::default().ephemeral_peer_data);
+
+        for network in [
+            Network::Main,
+            Network::Testnet(0),
+            Network::TestnetMock,
+            Network::RegTest,
+        ] {
+            let mut args = Args {
+                ephemeral_peer_data: true,
+                ..Args::default_with_network(network)
+            };
+            assert_eq!(
+                Err(CliArgsParseError::EphemeralPeerDataOffBaryon(network)),
+                args.second_parse(),
+                "{network}"
+            );
+        }
+
+        let mut baryon = Args::try_parse_from(["neptune-core", "--ephemeral-peer-data"]).unwrap();
+        assert_eq!(Network::BaryonTestnetMock, baryon.network);
+        assert!(baryon.ephemeral_peer_data);
+        assert_eq!(Ok(()), baryon.second_parse());
+    }
+
+    /// Baryon: `--no-bootstrap` and `--evict-for-newcomers` are off by
+    /// default, each refused on upstream's networks with its own error, and
+    /// accepted on the Baryon test network.
+    #[test]
+    fn no_bootstrap_and_evict_for_newcomers_are_for_the_baryon_networks_only() {
+        let defaults = Args::default();
+        assert!(!defaults.no_bootstrap);
+        assert!(!defaults.evict_for_newcomers);
+
+        for network in [
+            Network::Main,
+            Network::Testnet(0),
+            Network::TestnetMock,
+            Network::RegTest,
+        ] {
+            let mut without_bootstrap = Args {
+                no_bootstrap: true,
+                ..Args::default_with_network(network)
+            };
+            assert_eq!(
+                Err(CliArgsParseError::NoBootstrapOffBaryon(network)),
+                without_bootstrap.second_parse(),
+                "{network}"
+            );
+
+            let mut evicting = Args {
+                evict_for_newcomers: true,
+                ..Args::default_with_network(network)
+            };
+            assert_eq!(
+                Err(CliArgsParseError::EvictForNewcomersOffBaryon(network)),
+                evicting.second_parse(),
+                "{network}"
+            );
+        }
+
+        let mut baryon =
+            Args::try_parse_from(["neptune-core", "--no-bootstrap", "--evict-for-newcomers"])
+                .unwrap();
+        assert_eq!(Network::BaryonTestnetMock, baryon.network);
+        assert!(baryon.no_bootstrap);
+        assert!(baryon.evict_for_newcomers);
+        assert_eq!(Ok(()), baryon.second_parse());
+    }
+
+    /// Baryon: `--version` prints the package version alone, as upstream
+    /// does, and in a rehearsal build says so after it.
+    #[test]
+    fn the_version_names_a_rehearsal_build_only() {
+        use clap::CommandFactory;
+
+        let command = Args::command();
+        let version = command.get_version().unwrap();
+        if neptune_primitives::network::REHEARSAL_GENESIS {
+            assert_eq!(
+                concat!(env!("CARGO_PKG_VERSION"), " (rehearsal genesis)"),
+                version
+            );
+        } else {
+            assert_eq!(env!("CARGO_PKG_VERSION"), version);
+        }
     }
 }

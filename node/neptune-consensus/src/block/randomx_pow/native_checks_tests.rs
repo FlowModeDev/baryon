@@ -1,5 +1,7 @@
 //! The work checks of a block on a network whose proof of work is RandomX.
-//! Added by the Baryon project, 2026.
+//! Added by the Baryon project, 2026; the tests of the difficulty rule at the
+//! header check and at rule 0.e, in each state of the test network's switch
+//! (docs/design/test-network.md).
 //!
 //! The unit tests of this crate run with the stand-in in the place of
 //! RandomX (see the module `engine`), so blocks with valid work are found in
@@ -7,38 +9,132 @@
 
 use macro_rules_attr::apply;
 use neptune_mutator_set::mutator_set_accumulator::MutatorSetAccumulator;
+use neptune_primitives::difficulty_control::difficulty_control;
+use neptune_primitives::network::DifficultyRule;
 use neptune_primitives::timestamp::Timestamp;
 use rand::rng;
 use rand::RngExt;
+use tasm_lib::twenty_first::math::b_field_element::BFieldElement;
 
 use super::*;
 use crate::block::block_header::BlockHeaderValidationError;
 use crate::block::block_header::BlockHeaderWithBlockHashWitness;
 use crate::block::block_validation_error::BlockValidationError;
+use crate::block::difficulty_rule::with_baryon_testnet_mock_rule;
+use crate::block::test_helpers::invalid_empty_block;
 use crate::block::validity::predecessor_is_valid::PredecessorIsValid;
 use crate::block::Block;
+use crate::block::FUTUREDATING_LIMIT;
+use crate::consensus_rule_set::ConsensusRuleSet;
 use crate::proof_abstractions::tasm::program::TritonProgram;
 use crate::proof_abstractions::test_runtime::shared_tokio_runtime;
 
 const NETWORK: Network = Network::BaryonTestnetMock;
 
-/// A block on this parent, at the next height, an hour later: on
-/// `BaryonTestnetMock` that is late enough for the difficulty to reset to
-/// the network's genesis difficulty, which the block carries. It is a copy
-/// of the parent with a new header, because the work checks read only the
-/// header and the block hash.
+/// The reset interval of today's switch of `BaryonTestnetMock`: twice the
+/// target block interval.
+const RESET_INTERVAL: Timestamp = Timestamp::millis(1_176_000);
+
+/// Both variants of the difficulty rule, for tests that run in each state of
+/// the switch.
+const RULES: [DifficultyRule; 2] = [
+    DifficultyRule::Controller,
+    DifficultyRule::ResetToGenesis {
+        interval: RESET_INTERVAL,
+    },
+];
+
+/// A block on this parent, at the next height, an hour later, with the
+/// difficulty that the rule in force gives it. On a genesis parent that is
+/// the network's genesis difficulty under either variant of the rule. It is
+/// a copy of the parent with a new header, because the work checks read only
+/// the header and the block hash.
 fn block_after(parent: &Block, network: Network) -> Block {
-    let mut block = parent.clone();
     let parent_header = parent.header();
-    let header = &mut block.kernel.header;
-    header.height = parent_header.height.next();
-    header.prev_block_digest = parent.hash();
-    header.timestamp = parent_header.timestamp + Timestamp::hours(1);
-    header.difficulty = network.genesis_difficulty();
-    header.cumulative_proof_of_work = parent_header.cumulative_proof_of_work + header.difficulty;
+    let timestamp = parent_header.timestamp + Timestamp::hours(1);
+    let difficulty = Block::difficulty_required_by_rule_0e(
+        network,
+        timestamp,
+        parent_header.timestamp,
+        parent_header.difficulty,
+        parent_header.height,
+    )
+    .expect("an hour is more than the minimum block time");
+    let mut block = block_on(parent, parent_header, timestamp, difficulty);
+    block.kernel.header.prev_block_digest = parent.hash();
     block.unset_digest();
 
     block
+}
+
+/// A copy of `template` with a header on `parent` dated `timestamp`, at the
+/// next height, of difficulty `difficulty` and the cumulative work that
+/// follows.
+fn block_on(
+    template: &Block,
+    parent: &BlockHeader,
+    timestamp: Timestamp,
+    difficulty: Difficulty,
+) -> Block {
+    let mut block = template.clone();
+    let header = &mut block.kernel.header;
+    header.height = parent.height.next();
+    header.timestamp = timestamp;
+    header.difficulty = difficulty;
+    header.cumulative_proof_of_work = parent.cumulative_proof_of_work + difficulty;
+    block.unset_digest();
+
+    block
+}
+
+/// Twice the minimum: a parent difficulty that the controller and the reset
+/// treat differently, and that a test can still meet quickly.
+fn twice_the_minimum() -> Difficulty {
+    Difficulty::from_biguint(BigUint::from(Difficulty::MINIMUM) * 2u32).unwrap()
+}
+
+/// What `rule` gives a block dated `elapsed` after `parent`, computed here
+/// and not through `difficulty_rule`.
+fn difficulty_by_hand(
+    rule: DifficultyRule,
+    parent: &BlockHeader,
+    elapsed: Timestamp,
+) -> Difficulty {
+    let controller = difficulty_control(
+        parent.timestamp + elapsed,
+        parent.timestamp,
+        parent.difficulty,
+        NETWORK.target_block_interval(),
+        parent.height,
+    );
+    match rule {
+        DifficultyRule::Controller => controller,
+        DifficultyRule::ResetToGenesis { interval } if elapsed >= interval => {
+            NETWORK.genesis_difficulty()
+        }
+        DifficultyRule::ResetToGenesis { .. } => controller,
+    }
+}
+
+/// A parent at height 5 of twice the minimum difficulty, dated a day after
+/// the genesis block.
+fn later_parent(genesis: &Block) -> BlockHeader {
+    let mut parent = *genesis.header();
+    parent.height = 5u64.into();
+    parent.timestamp += Timestamp::days(1);
+    parent.difficulty = twice_the_minimum();
+    parent.cumulative_proof_of_work = parent.cumulative_proof_of_work + twice_the_minimum();
+
+    parent
+}
+
+/// Times around the reset interval.
+fn around_the_reset_interval() -> [Timestamp; 3] {
+    [
+        Timestamp::millis(RESET_INTERVAL.to_millis() - 1),
+        RESET_INTERVAL,
+        Timestamp::millis(RESET_INTERVAL.to_millis() + 1),
+    ]
 }
 
 /// What each of the four work checks says of this block on this parent:
@@ -126,13 +222,16 @@ fn work_is_judged_by_the_difficulty_of_the_block_and_never_of_its_parent() {
 
     // A parent whose difficulty no output could meet. The block resets the
     // difficulty, so it stays valid on that parent, with or without work as
-    // the rule says.
+    // the rule says. Baryon: under the reset rule, whatever the state of the
+    // switch.
     let mut hard_parent = *genesis.header();
     hard_parent.difficulty = Difficulty::MAXIMUM;
-    let valid = with_work(block.clone(), NETWORK, true);
-    assert_eq!([true; 4], verdicts(&valid, &hard_parent, NETWORK));
-    let invalid = with_work(block.clone(), NETWORK, false);
-    assert_eq!([false; 4], verdicts(&invalid, &hard_parent, NETWORK));
+    with_baryon_testnet_mock_rule(RULES[1], || {
+        let valid = with_work(block.clone(), NETWORK, true);
+        assert_eq!([true; 4], verdicts(&valid, &hard_parent, NETWORK));
+        let invalid = with_work(block.clone(), NETWORK, false);
+        assert_eq!([false; 4], verdicts(&invalid, &hard_parent, NETWORK));
+    });
 
     // A block of twice the minimum difficulty whose output meets the minimum
     // and not its own difficulty. Its parent, the genesis block, has the
@@ -161,11 +260,14 @@ fn block_that_resets_the_difficulty_needs_work_as_well() {
     let block = block_after(&genesis, NETWORK);
 
     // The conditions under which upstream's rules ask no work of a block.
-    assert!(Block::should_reset_difficulty(
-        NETWORK,
-        block.header().timestamp,
-        parent.timestamp
-    ));
+    // Baryon: they hold while the switch resets the difficulty.
+    if NETWORK.difficulty_reset_interval().is_some() {
+        assert!(Block::should_reset_difficulty(
+            NETWORK,
+            block.header().timestamp,
+            parent.timestamp
+        ));
+    }
     assert_eq!(NETWORK.genesis_difficulty(), block.header().difficulty);
 
     let without = with_work(block.clone(), NETWORK, false);
@@ -435,4 +537,321 @@ fn fork_choice_rule_is_its_condition_on_heights_and_work() {
         (height, cumulative),
         (lower, cumulative)
     ));
+}
+
+/// Baryon: in each state of the switch, the header check takes the
+/// difficulty that the rule gives a block around the reset interval, and
+/// refuses the other variant's where the two differ
+/// (docs/design/test-network.md).
+#[test]
+fn header_check_follows_the_difficulty_rule_in_each_switch_state() {
+    let genesis = Block::genesis(NETWORK);
+    let parent = later_parent(&genesis);
+    for rule in RULES {
+        with_baryon_testnet_mock_rule(rule, || {
+            for elapsed in around_the_reset_interval() {
+                let timestamp = parent.timestamp + elapsed;
+                let check = |difficulty: Difficulty| {
+                    let block = block_on(&genesis, &parent, timestamp, difficulty);
+                    BlockHeaderWithBlockHashWitness::new(*block.header(), (&block).into())
+                        .validate_against_parent_at(&parent, NETWORK, timestamp)
+                };
+
+                // The rule's difficulty passes the difficulty check; the
+                // work, not drawn here, is all that may still be missing.
+                let expected = difficulty_by_hand(rule, &parent, elapsed);
+                assert!(
+                    matches!(
+                        check(expected),
+                        Ok(()) | Err(BlockHeaderValidationError::ProofOfWork)
+                    ),
+                    "{rule:?} {elapsed}"
+                );
+
+                for other in RULES {
+                    let theirs = difficulty_by_hand(other, &parent, elapsed);
+                    if theirs != expected {
+                        assert_eq!(
+                            Err(BlockHeaderValidationError::Difficulty),
+                            check(theirs),
+                            "{rule:?} {elapsed}"
+                        );
+                    }
+                }
+            }
+
+            // With work, the block is valid.
+            let timestamp = parent.timestamp + RESET_INTERVAL;
+            let difficulty = difficulty_by_hand(rule, &parent, RESET_INTERVAL);
+            let block = with_work(
+                block_on(&genesis, &parent, timestamp, difficulty),
+                NETWORK,
+                true,
+            );
+            assert_eq!(
+                Ok(()),
+                BlockHeaderWithBlockHashWitness::new(*block.header(), (&block).into())
+                    .validate_against_parent_at(&parent, NETWORK, timestamp),
+                "{rule:?}"
+            );
+        });
+    }
+
+    // The two variants do differ on this parent at the interval.
+    assert_ne!(
+        difficulty_by_hand(RULES[0], &parent, RESET_INTERVAL),
+        difficulty_by_hand(RULES[1], &parent, RESET_INTERVAL)
+    );
+}
+
+/// Baryon: on the Baryon networks the header check refuses a block dated
+/// before its parent, at its parent's time or less than the minimum block
+/// time after it, whatever its difficulty, and one dated too far into the
+/// future (docs/design/test-network.md).
+#[test]
+fn header_check_refuses_disordered_and_future_timestamps() {
+    let genesis = Block::genesis(NETWORK);
+    let parent = later_parent(&genesis);
+    let minimum = NETWORK.minimum_block_time();
+    for rule in RULES {
+        with_baryon_testnet_mock_rule(rule, || {
+            for timestamp in [
+                parent.timestamp - Timestamp::hours(1),
+                parent.timestamp - Timestamp::millis(1),
+                parent.timestamp,
+                parent.timestamp + minimum - Timestamp::millis(1),
+            ] {
+                for difficulty in [
+                    Difficulty::MINIMUM,
+                    twice_the_minimum(),
+                    NETWORK.genesis_difficulty(),
+                ] {
+                    let block = block_on(&genesis, &parent, timestamp, difficulty);
+                    let with_witness =
+                        BlockHeaderWithBlockHashWitness::new(*block.header(), (&block).into());
+                    assert_eq!(
+                        Err(BlockHeaderValidationError::MinimumBlockTime),
+                        with_witness.validate_against_parent(&parent, NETWORK),
+                        "{rule:?} {timestamp}"
+                    );
+                    assert_eq!(
+                        Err(BlockHeaderValidationError::MinimumBlockTime),
+                        with_witness.validate_against_parent_at(&parent, NETWORK, timestamp),
+                        "{rule:?} {timestamp}"
+                    );
+                    assert!(!block.has_proof_of_work(NETWORK, &parent), "{rule:?}");
+                }
+            }
+
+            // At the minimum block time the order is right.
+            let timestamp = parent.timestamp + minimum;
+            let difficulty = difficulty_by_hand(rule, &parent, minimum);
+            let block = block_on(&genesis, &parent, timestamp, difficulty);
+            let with_witness =
+                BlockHeaderWithBlockHashWitness::new(*block.header(), (&block).into());
+            assert!(
+                matches!(
+                    with_witness.validate_against_parent_at(&parent, NETWORK, timestamp),
+                    Ok(()) | Err(BlockHeaderValidationError::ProofOfWork)
+                ),
+                "{rule:?}"
+            );
+
+            // The future limit, against the clock of the check.
+            let now = timestamp - FUTUREDATING_LIMIT;
+            assert_eq!(
+                Err(BlockHeaderValidationError::FutureDating),
+                with_witness.validate_against_parent_at(&parent, NETWORK, now),
+                "{rule:?}"
+            );
+            let now = timestamp - FUTUREDATING_LIMIT + Timestamp::millis(1);
+            assert!(
+                matches!(
+                    with_witness.validate_against_parent_at(&parent, NETWORK, now),
+                    Ok(()) | Err(BlockHeaderValidationError::ProofOfWork)
+                ),
+                "{rule:?}"
+            );
+        });
+    }
+}
+
+/// Baryon: upstream's networks keep upstream's header check: it does not
+/// look at the order of the timestamps, nor at the clock.
+#[test]
+fn upstream_header_check_ignores_the_order_and_the_clock() {
+    let network = Network::Testnet(42);
+    let genesis = Block::genesis(network);
+    let mut parent = *genesis.header();
+    parent.height = 5u64.into();
+    for timestamp in [parent.timestamp - Timestamp::millis(1), parent.timestamp] {
+        let difficulty = difficulty_control(
+            timestamp,
+            parent.timestamp,
+            parent.difficulty,
+            network.target_block_interval(),
+            parent.height,
+        );
+        let block = block_on(&genesis, &parent, timestamp, difficulty);
+        let with_witness = BlockHeaderWithBlockHashWitness::new(*block.header(), (&block).into());
+        let far_past = timestamp - Timestamp::days(1);
+        for verdict in [
+            with_witness.validate_against_parent(&parent, network),
+            with_witness.validate_against_parent_at(&parent, network, far_past),
+        ] {
+            assert!(
+                matches!(
+                    verdict,
+                    Ok(()) | Err(BlockHeaderValidationError::ProofOfWork)
+                ),
+                "{timestamp}"
+            );
+        }
+    }
+}
+
+/// Baryon: rule 0.e asks of a block the difficulty that the header check
+/// and the guesser give it, in each state of the switch, and none of a block
+/// that rule 0.d refuses.
+#[test]
+fn rule_0e_follows_the_difficulty_rule_in_each_switch_state() {
+    let genesis = Block::genesis(NETWORK);
+    let parent = later_parent(&genesis);
+    let rule_0e = |timestamp: Timestamp| {
+        Block::difficulty_required_by_rule_0e(
+            NETWORK,
+            timestamp,
+            parent.timestamp,
+            parent.difficulty,
+            parent.height,
+        )
+    };
+    for rule in RULES {
+        with_baryon_testnet_mock_rule(rule, || {
+            for elapsed in around_the_reset_interval() {
+                assert_eq!(
+                    Some(difficulty_by_hand(rule, &parent, elapsed)),
+                    rule_0e(parent.timestamp + elapsed),
+                    "{rule:?} {elapsed}"
+                );
+            }
+            let minimum = NETWORK.minimum_block_time();
+            assert_eq!(
+                None,
+                rule_0e(parent.timestamp - Timestamp::millis(1)),
+                "{rule:?}"
+            );
+            assert_eq!(None, rule_0e(parent.timestamp), "{rule:?}");
+            assert_eq!(
+                None,
+                rule_0e(parent.timestamp + minimum - Timestamp::millis(1)),
+                "{rule:?}"
+            );
+            assert!(rule_0e(parent.timestamp + minimum).is_some(), "{rule:?}");
+        });
+    }
+}
+
+/// What `Block::validate` says of `block` on `parent` at `now`, up to the
+/// block's proof.
+fn validate_up_to_the_proof(
+    block: &Block,
+    parent: &Block,
+    now: Timestamp,
+    network: Network,
+) -> Result<(), BlockValidationError> {
+    let parent_mutator_set = parent.mutator_set_accumulator_after(network).unwrap();
+    let parent_info = PredecessorIsValid::for_network(network).parent_block_info(
+        parent,
+        &ConsensusRuleSet::epoch_table(network),
+        Block::genesis_digest(network),
+        network,
+    );
+    block.validate_except_proof(
+        &parent_info,
+        &parent_mutator_set,
+        Some(&parent.body().block_mmr_accumulator),
+        now,
+        network,
+    )
+}
+
+/// Baryon: in the validation of a whole block, rule 0.e refuses in each
+/// state of the switch a block that carries the other state's difficulty,
+/// and rule 0.d a block dated at its parent's time
+/// (docs/design/test-network.md).
+#[test]
+fn block_validation_applies_rule_0e_in_each_switch_state() {
+    // A genesis parent of twice the minimum difficulty: after a genesis
+    // parent the controller keeps its difficulty, and the reset gives the
+    // network's genesis difficulty.
+    let mut parent = Block::genesis(NETWORK);
+    parent.kernel.header.difficulty = twice_the_minimum();
+    parent.unset_digest();
+    let template = invalid_empty_block(&parent, NETWORK);
+    let at = |timestamp: Timestamp, difficulty: Difficulty| {
+        let mut block = template.clone();
+        let cumulative_proof_of_work = parent.header().cumulative_proof_of_work + difficulty;
+        block.set_difficulty_related_fields(timestamp, difficulty, Some(cumulative_proof_of_work));
+        validate_up_to_the_proof(&block, &parent, timestamp, NETWORK)
+    };
+
+    let timestamp = parent.header().timestamp + RESET_INTERVAL;
+    let by_rule = RULES.map(|rule| difficulty_by_hand(rule, parent.header(), RESET_INTERVAL));
+    assert_ne!(by_rule[0], by_rule[1]);
+    for (rule, own) in RULES.into_iter().zip(by_rule) {
+        with_baryon_testnet_mock_rule(rule, || {
+            let verdict = at(timestamp, own);
+            assert!(
+                !matches!(
+                    verdict,
+                    Err(BlockValidationError::Difficulty | BlockValidationError::MinimumBlockTime)
+                ),
+                "{rule:?}: {verdict:?}"
+            );
+            for other in by_rule.into_iter().filter(|other| *other != own) {
+                assert_eq!(
+                    Err(BlockValidationError::Difficulty),
+                    at(timestamp, other),
+                    "{rule:?}"
+                );
+            }
+            assert_eq!(
+                Err(BlockValidationError::MinimumBlockTime),
+                at(parent.header().timestamp, own),
+                "{rule:?}"
+            );
+        });
+    }
+}
+
+/// Baryon: a parent dated within the minimum block time of the field's
+/// modulus, where the field sum of rule 0.d wraps around to a small value.
+/// On the Baryon test network rule 0.e refuses a block dated after that
+/// small value, which is dated before its parent; upstream's networks keep
+/// upstream's verdict, which lets it past rules 0.d and 0.e.
+#[test]
+fn rule_0e_refuses_a_block_dated_before_a_parent_at_the_end_of_the_field() {
+    for network in [NETWORK, Network::Testnet(42)] {
+        let mut parent = Block::genesis(network);
+        parent.kernel.header.timestamp = Timestamp(BFieldElement::new(BFieldElement::P - 1));
+        parent.unset_digest();
+        let block = invalid_empty_block(&parent, network);
+        let timestamp = block.header().timestamp;
+        assert!(timestamp < parent.header().timestamp);
+        assert!(timestamp >= parent.header().timestamp + network.minimum_block_time());
+
+        let verdict = validate_up_to_the_proof(&block, &parent, timestamp, network);
+        if network.is_baryon_family() {
+            assert_eq!(Err(BlockValidationError::MinimumBlockTime), verdict);
+        } else {
+            assert!(
+                !matches!(
+                    verdict,
+                    Err(BlockValidationError::Difficulty | BlockValidationError::MinimumBlockTime)
+                ),
+                "{network}: {verdict:?}"
+            );
+        }
+    }
 }

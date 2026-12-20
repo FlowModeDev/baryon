@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the address prefix is visible in the
+// crate, for `--evict-for-newcomers`.
+
 //! Per-source limits on inbound libp2p connections, enforced before any
 //! cryptography runs.
 //!
@@ -72,14 +75,17 @@ impl std::error::Error for RefusalReason {}
 
 /// A `/24` or `/64`, the granularity at which one operator usually controls
 /// addresses.
+///
+/// Baryon: visible in the crate, so that `--evict-for-newcomers` groups peers
+/// by the same prefixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Prefix {
+pub(crate) enum Prefix {
     V4([u8; 3]),
     V6([u8; 8]),
 }
 
 impl Prefix {
-    fn of(ip: IpAddr) -> Self {
+    pub(crate) fn of(ip: IpAddr) -> Self {
         match ip {
             IpAddr::V4(v4) => {
                 let [a, b, c, _] = v4.octets();

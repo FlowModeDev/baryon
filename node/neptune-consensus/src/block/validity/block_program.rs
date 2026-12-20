@@ -1,3 +1,7 @@
+// Modified by the Baryon project, 2026: the program digest that a block's
+// claim names is also given by `program_hash_for`, which the chain tag reads
+// (docs/design/test-network.md).
+
 use std::sync::OnceLock;
 
 use itertools::Itertools;
@@ -44,33 +48,37 @@ impl BlockProgram {
     const ILLEGAL_FEE: i128 = 1_000_210;
     const PROOF_SIZE_INDICATOR_TOO_BIG: i128 = 1_000_211;
 
+    /// Baryon: the digest of the block program that the claim of a block
+    /// under `consensus_rule_set` names, as [`Self::claim`] uses it. The chain
+    /// tag commits to it (docs/design/test-network.md).
+    pub fn program_hash_for(consensus_rule_set: ConsensusRuleSet) -> Digest {
+        const PRE_HF_GAMMA_PROGRAM_HASH: &str =
+            "72d46afed8a1bf162814a432cf1ebe0f16a1cdb84bd339badc6fbd499172c3474c285dd0d5ba4e0c";
+        const HF_GAMMA_PROGRAM_HASH: &str =
+            "f87bda68a0959a023fd1843ca47ab72fab871a853f392fc6e3f889ef10206f89b3f8a8ec2743d78d";
+        match consensus_rule_set {
+            ConsensusRuleSet::Reboot
+            | ConsensusRuleSet::HardforkAlpha
+            | ConsensusRuleSet::TvmProofVersion1
+            | ConsensusRuleSet::HardforkBeta => {
+                Digest::try_from_hex(PRE_HF_GAMMA_PROGRAM_HASH).unwrap()
+            }
+            ConsensusRuleSet::HardforkGamma => Digest::try_from_hex(HF_GAMMA_PROGRAM_HASH).unwrap(),
+            ConsensusRuleSet::HardforkDelta | ConsensusRuleSet::SoftforkEpsilon => {
+                BlockProgram.hash()
+            }
+        }
+    }
+
     pub fn claim(
         block_body: &BlockBody,
         appendix: &BlockAppendix,
         consensus_rule_set: ConsensusRuleSet,
     ) -> Claim {
-        let (program_hash, proof_version) = {
-            const PRE_HF_GAMMA_PROGRAM_HASH: &str =
-                "72d46afed8a1bf162814a432cf1ebe0f16a1cdb84bd339badc6fbd499172c3474c285dd0d5ba4e0c";
-            const HF_GAMMA_PROGRAM_HASH: &str =
-                "f87bda68a0959a023fd1843ca47ab72fab871a853f392fc6e3f889ef10206f89b3f8a8ec2743d78d";
-            let hash = match consensus_rule_set {
-                ConsensusRuleSet::Reboot
-                | ConsensusRuleSet::HardforkAlpha
-                | ConsensusRuleSet::TvmProofVersion1
-                | ConsensusRuleSet::HardforkBeta => {
-                    Digest::try_from_hex(PRE_HF_GAMMA_PROGRAM_HASH).unwrap()
-                }
-                ConsensusRuleSet::HardforkGamma => {
-                    Digest::try_from_hex(HF_GAMMA_PROGRAM_HASH).unwrap()
-                }
-                ConsensusRuleSet::HardforkDelta | ConsensusRuleSet::SoftforkEpsilon => {
-                    BlockProgram.hash()
-                }
-            };
-
-            (hash, consensus_rule_set.triton_proof_version().version())
-        };
+        let (program_hash, proof_version) = (
+            Self::program_hash_for(consensus_rule_set),
+            consensus_rule_set.triton_proof_version().version(),
+        );
         Claim::new(program_hash)
             .with_input(block_body.mast_hash().reversed().values().to_vec())
             .with_output(appendix.claims_as_output())

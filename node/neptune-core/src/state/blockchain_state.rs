@@ -1,5 +1,6 @@
 // Modified by the Baryon project, 2026: the mutator set after a
-// block takes the network (docs/design/emission.md, 2.3).
+// block takes the network (docs/design/emission.md, 2.3); the Baryon networks
+// have no lustration status (docs/design/emission.md, 5.3).
 
 use neptune_archive::archival_state::ArchivalState;
 use neptune_consensus::block::pow::LustrationStatus;
@@ -162,7 +163,9 @@ impl BlockchainState {
 
     /// Return the lustration status of the blockchain at the current tip.
     ///
-    /// If the lustration rule is not yet active, returns None.
+    /// If the lustration rule is not yet active, returns None. Baryon: always
+    /// None on a network without lustration, such as the Baryon networks
+    /// (docs/design/emission.md, 5.3).
     ///
     /// # Panics
     /// - If lustration rules have been activated, but no lustration status can
@@ -172,7 +175,9 @@ impl BlockchainState {
         // If the lustration status can be read from the header, the lustration
         // status must be set. Otherwise, this function reads
         let height = self.tip_height();
-        if ConsensusRuleSet::first_lustration_block(self.light_state().network()) > height {
+        let first_lustration_block =
+            ConsensusRuleSet::first_lustration_block(self.light_state().network())?;
+        if first_lustration_block > height {
             return None;
         }
 
@@ -190,7 +195,8 @@ impl BlockchainState {
     ///
     /// If the lustration rule is not yet active, returns None, otherwise
     /// returns the AOCL leaf index for the last input that must lustrate. All
-    /// AOCL leafs after the threshold do not need to lustrate.
+    /// AOCL leafs after the threshold do not need to lustrate. Baryon: always
+    /// None on a network without lustration.
     ///
     /// # Warning
     /// - The consensus rule is defined in terms of the absolute index set's
@@ -218,4 +224,53 @@ pub struct BlockchainArchivalState {
 
     /// The present tip.
     pub light_state: LightState,
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use macro_rules_attr::apply;
+    use neptune_consensus::block::test_helpers::invalid_empty_block;
+    use neptune_primitives::network::Network;
+    use neptune_wallet::wallet_entropy::WalletEntropy;
+
+    use crate::application::config::cli_args;
+    use crate::tests::shared::globalstate::mock_genesis_global_state;
+    use crate::tests::shared_tokio_runtime;
+    use crate::Block;
+
+    /// Baryon (docs/design/emission.md, 5.3): past block 1, the chain of a
+    /// Baryon network has no lustration status and no lustration threshold,
+    /// where an upstream network has both.
+    #[apply(shared_tokio_runtime)]
+    async fn baryon_chain_has_no_lustration_status() {
+        for (network, lustrates) in [
+            (Network::BaryonTestnetMock, false),
+            (Network::RegTest, true),
+        ] {
+            let mut state_lock = mock_genesis_global_state(
+                2,
+                WalletEntropy::new_random(),
+                cli_args::Args::default_with_network(network),
+            )
+            .await;
+            let block1 = invalid_empty_block(&Block::genesis(network), network);
+            let block2 = invalid_empty_block(&block1, network);
+            state_lock.set_new_tip(block1).await.unwrap();
+            state_lock.set_new_tip(block2).await.unwrap();
+
+            let state = state_lock.lock_guard().await;
+            assert_eq!(2, state.chain.tip_height().value(), "{network}");
+            assert_eq!(
+                lustrates,
+                state.chain.lustration_status().is_some(),
+                "{network}"
+            );
+            assert_eq!(
+                lustrates,
+                state.chain.lustration_threshold().is_some(),
+                "{network}"
+            );
+        }
+    }
 }

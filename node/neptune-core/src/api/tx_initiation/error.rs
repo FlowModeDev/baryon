@@ -1,7 +1,9 @@
 //! provides error types related to initiating transactions.
 
 // Modified by the Baryon project, 2026: an error for a fee that
-// does not pay the burn (docs/design/emission.md, 2.4).
+// does not pay the burn (docs/design/emission.md, 2.4); errors for a payment
+// without a fee where the node has no default fee, and for a default fee that
+// does not settle (public test network, default fee).
 
 use neptune_consensus::proof_abstractions::error::CreateProofError;
 use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
@@ -69,6 +71,28 @@ pub enum CreateTxError {
     FeeBelowBurn {
         fee: NativeCurrencyAmount,
         minimum: NativeCurrencyAmount,
+    },
+
+    /// Baryon: no fee was given, and the node chooses a default fee only on
+    /// the Baryon networks and for transactions that are not transparent
+    /// (public test network, default fee).
+    #[error(
+        "a fee is required: the node chooses a default fee only on the Baryon \
+         networks, and not for transparent transactions"
+    )]
+    FeeRequired,
+
+    /// Baryon: in every round of input selection, the default fee selected
+    /// inputs that its estimate did not pay for, for instance because the
+    /// wallet's coins are too small to pay their own burn
+    /// (public test network, default fee).
+    #[error(
+        "the default fee did not settle in {rounds} rounds of input selection \
+         (last estimate: {fee}); give a fee"
+    )]
+    DefaultFeeUnsettled {
+        rounds: usize,
+        fee: NativeCurrencyAmount,
     },
 }
 /// enumerates possible upgrade-proof errors

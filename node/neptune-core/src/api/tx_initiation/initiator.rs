@@ -2,7 +2,10 @@
 
 // Modified by the Baryon project, 2026: a fee that does not pay
 // the burn is refused before proving, for a chained link too
-// (docs/design/emission.md, 2.4).
+// (docs/design/emission.md, 2.4); a payment without a fee pays the least fee
+// that covers the burn of its weight (public test network, default fee); its
+// test pays without accepting lustrations, which the Baryon networks do not
+// have (docs/design/emission.md, 5.3).
 //!
 //! [TransactionInitiator] wraps the [builder](super::builder) API.
 //!
@@ -19,12 +22,15 @@ use std::sync::Arc;
 
 use itertools::Itertools;
 use neptune_consensus::block::emission;
+use neptune_consensus::block::pow::LustrationStatus;
 use neptune_consensus::chaintx::link_tx::LinkTx;
 use neptune_consensus::consensus_rule_set::ConsensusRuleSet;
 use neptune_consensus::proof_abstractions::tasm::program::TritonVmProofJobOptions;
 use neptune_consensus::proof_abstractions::triton_vm_job_queue::vm_job_queue;
+use neptune_consensus::transaction::announcement::Announcement;
 use neptune_consensus::transaction::lock_script::LockScript;
 use neptune_consensus::transaction::transaction_proof::TransactionProofType;
+use neptune_consensus::transaction::transparent_input::TransparentInput;
 use neptune_consensus::transaction::utxo::Utxo;
 use neptune_consensus::transaction::Transaction;
 use neptune_consensus::transaction::TransactionProof;
@@ -42,6 +48,7 @@ use num_traits::CheckedAdd;
 use num_traits::CheckedSub;
 use num_traits::Zero;
 use tasm_lib::prelude::Digest;
+use tasm_lib::twenty_first::math::bfield_codec::BFieldCodec;
 use tracing::trace;
 
 use super::error;
@@ -274,11 +281,15 @@ impl TransactionInitiator {
     }
 
     /// Build and broadcast a regular transaction.
+    ///
+    /// Baryon: with no `fee`, the node pays the least fee that covers the
+    /// burn of the transaction's weight, on the Baryon networks only; on other
+    /// networks a fee is required (public test network, default fee).
     pub async fn send(
         &mut self,
         outputs: impl IntoIterator<Item = impl Into<OutputFormat>>,
         change_policy: ChangePolicy,
-        fee: NativeCurrencyAmount,
+        fee: Option<NativeCurrencyAmount>,
         timestamp: Timestamp,
         accept_lustrations: bool,
     ) -> Result<TxCreationArtifacts, error::SendError> {
@@ -300,6 +311,9 @@ impl TransactionInitiator {
     /// it transparent. In this case, the transaction contains an announcement
     /// containing the consumed and produced UTXOs along with the commitment
     /// randomness.
+    ///
+    /// Baryon: the fee stays required, since the transparency announcement is
+    /// not covered by the bound of the default fee.
     pub async fn send_transparent(
         &mut self,
         outputs: impl IntoIterator<Item = impl Into<OutputFormat>>,
@@ -313,7 +327,7 @@ impl TransactionInitiator {
         self.send_inner(
             outputs,
             change_policy,
-            fee,
+            Some(fee),
             timestamp,
             true,
             accept_lustrations,
@@ -453,7 +467,7 @@ impl TransactionInitiator {
         ),
         error::SendError,
     > {
-        self.private().check_proceed_with_send(fee).await?;
+        self.private().check_proceed_with_send(Some(fee)).await?;
 
         let (
             link_primitive_witness,
@@ -735,7 +749,7 @@ impl TransactionInitiator {
         &mut self,
         outputs: impl IntoIterator<Item = impl Into<OutputFormat>>,
         change_policy: ChangePolicy,
-        fee: NativeCurrencyAmount,
+        fee: Option<NativeCurrencyAmount>,
         timestamp: Timestamp,
         transparent: bool,
         accept_lustrations: bool,
@@ -777,6 +791,10 @@ impl TransactionInitiator {
     /// This function *must* hold the same lock in order to avoid race
     /// conditions during the construction of a transaction.
     ///
+    /// Baryon: with no `fee`, the fee is the default fee of
+    /// [`select_inputs_with_default_fee`], on the Baryon networks and for
+    /// transactions that are not transparent only.
+    ///
     /// # Panics
     /// - If a lock type imcompatible with the selected [`ChangePolicy`] is
     ///   used.
@@ -784,7 +802,7 @@ impl TransactionInitiator {
         mut state_lock: StateLock<'a>,
         outputs: impl IntoIterator<Item = impl Into<OutputFormat>>,
         change_policy: ChangePolicy,
-        fee: NativeCurrencyAmount,
+        fee: Option<NativeCurrencyAmount>,
         timestamp: Timestamp,
         transparent: bool,
         input_selection_policy: InputSelectionPolicy,
@@ -798,10 +816,6 @@ impl TransactionInitiator {
             .build(&state_lock)
             .await;
 
-        // select inputs
-        let spend_amount = tx_outputs.total_native_coins() + fee;
-        trace!("spend_amount: {spend_amount}");
-
         let current_height = state_lock.gs().chain.tip().header().height;
         let validator = state_lock.gs().utxo_validator();
         let lustration_threshold = state_lock.gs().chain.lustration_threshold();
@@ -811,15 +825,42 @@ impl TransactionInitiator {
             .get_wallet_status(&validator)
             .await;
         let spendable_inputs = wallet_status.spendable_inputs(timestamp);
-        let input_candidates = spendable_inputs
+        let input_candidates: Vec<InputCandidate> = spendable_inputs
             .into_iter()
             .map(|synced_utxo| InputCandidate::from_synced_utxo(synced_utxo, current_height))
             .collect();
-        let selected_inputs = InputSelector::new(lustration_threshold)
-            .input_candidates(input_candidates)
-            .policy(input_selection_policy)
-            .spend_amount(spend_amount)
-            .build()?;
+
+        // select inputs
+        let (selected_inputs, fee) = {
+            let select_inputs = |spend_amount: NativeCurrencyAmount| {
+                trace!("spend_amount: {spend_amount}");
+                InputSelector::new(lustration_threshold)
+                    .input_candidates(input_candidates.clone())
+                    .policy(input_selection_policy)
+                    .spend_amount(spend_amount)
+                    .build()
+            };
+            match fee {
+                Some(fee) => (select_inputs(tx_outputs.total_native_coins() + fee)?, fee),
+
+                // Baryon: the default fee (public test network, default fee).
+                // A transparent transaction's extra announcement is not
+                // covered by its bound, and other networks keep their rules.
+                None => {
+                    let network = state_lock.cli().network;
+                    if transparent || !network.is_baryon_family() {
+                        return Err(error::CreateTxError::FeeRequired.into());
+                    }
+                    let lustration_status = state_lock.gs().chain.lustration_status();
+                    select_inputs_with_default_fee(
+                        tx_outputs.total_native_coins(),
+                        tx_outputs.len(),
+                        lustration_status,
+                        select_inputs,
+                    )?
+                }
+            }
+        };
         trace!("selected {} inputs for transaction.", selected_inputs.len());
 
         let unlocked_inputs = state_lock.gs().unlock_inputs(selected_inputs).await;
@@ -906,7 +947,7 @@ impl TransactionInitiator {
         &self,
         outputs: impl IntoIterator<Item = impl Into<OutputFormat>>,
         change_policy: ChangePolicy,
-        fee: NativeCurrencyAmount,
+        fee: Option<NativeCurrencyAmount>,
         timestamp: Timestamp,
         transparent: bool,
         input_selection_policy: InputSelectionPolicy,
@@ -942,7 +983,7 @@ impl TransactionInitiator {
         &mut self,
         outputs: impl IntoIterator<Item = impl Into<OutputFormat>>,
         change_policy: ChangePolicy,
-        fee: NativeCurrencyAmount,
+        fee: Option<NativeCurrencyAmount>,
         timestamp: Timestamp,
         transparent: bool,
         input_selection_policy: InputSelectionPolicy,
@@ -971,5 +1012,405 @@ impl TransactionInitiator {
 
     fn private(&self) -> super::private::TransactionInitiatorPrivate {
         super::private::TransactionInitiatorPrivate::new(self.global_state_lock.clone())
+    }
+}
+
+/// Baryon: the most rounds of input selection that the default fee makes
+/// (public test network, default fee).
+const DEFAULT_FEE_SELECTION_ROUNDS: usize = 3;
+
+/// Baryon: the default fee of a payment with these numbers of inputs and of
+/// outputs, its change output not counted, whose inputs' lustration
+/// announcements add `lustration_words` to the encoded announcements
+/// (public test network, default fee).
+///
+/// It is the least fee, as [`emission::tx_min_burn_fee`] gives it, of such a
+/// transaction with one more output for change, an on-chain notification of
+/// [`emission::NOTIFICATION_WORDS_BOUND`] words for each output, and the
+/// length word of the list of announcements. A transaction with no change
+/// output or with off-chain notifications weighs less, so this fee pays its
+/// burn too. `None` if the weight or the fee overflows.
+fn default_fee(
+    inputs: usize,
+    outputs: usize,
+    lustration_words: usize,
+) -> Option<NativeCurrencyAmount> {
+    let outputs = outputs.checked_add(1)?;
+    let notification_words = usize::try_from(emission::NOTIFICATION_WORDS_BOUND)
+        .ok()?
+        .checked_mul(outputs)?;
+    let announcement_words = notification_words
+        .checked_add(lustration_words)?
+        .checked_add(1)?;
+    emission::min_burn_fee_of_counts(inputs, outputs, announcement_words)
+}
+
+/// Baryon: the words that the lustration announcements of these inputs add
+/// to a kernel's encoded announcements, their length words included. The
+/// transaction details builder makes the same announcements from the unlocked
+/// inputs, under the same lustration status.
+fn lustration_words(
+    lustration_status: Option<LustrationStatus>,
+    inputs: &[InputCandidate],
+) -> usize {
+    let Some(lustration_status) = lustration_status else {
+        return 0;
+    };
+    let inputs = inputs
+        .iter()
+        .map(|input| {
+            let synced_utxo = &input.synced_utxo;
+            TransparentInput {
+                utxo: synced_utxo.utxo.clone(),
+                aocl_leaf_index: synced_utxo.aocl_leaf_index,
+                sender_randomness: synced_utxo.sender_randomness,
+                receiver_preimage: synced_utxo.receiver_preimage,
+            }
+        })
+        .collect_vec();
+    let lustrations = Announcement::lustration_announcements(lustration_status, &inputs);
+    lustrations.encode().len() - Vec::<Announcement>::new().encode().len()
+}
+
+/// Baryon: the inputs and the default fee of a payment that gives no fee
+/// (public test network, default fee).
+///
+/// The estimate starts from one input. Each round selects inputs for the
+/// outputs and the fee, then computes with [`default_fee`] the fee that the
+/// selected inputs need, their lustration announcements included. The rounds
+/// end when that fee is at most the fee the round selected for, or when the
+/// selected inputs cover the outputs and that fee as well, which is then the
+/// fee of the payment. It pays the burn of the transaction as it will be
+/// built, so one attempt to build it suffices and a change key is derived
+/// once. A selection that cannot cover the outputs and the fee it needs is
+/// returned too, and the transaction details builder reports the shortfall.
+fn select_inputs_with_default_fee(
+    outputs_amount: NativeCurrencyAmount,
+    num_outputs: usize,
+    lustration_status: Option<LustrationStatus>,
+    mut select_inputs: impl FnMut(
+        NativeCurrencyAmount,
+    ) -> Result<Vec<InputCandidate>, error::CreateTxError>,
+) -> Result<(Vec<InputCandidate>, NativeCurrencyAmount), error::CreateTxError> {
+    let spend_amount = |fee: NativeCurrencyAmount| {
+        outputs_amount
+            .checked_add(&fee)
+            .ok_or(error::CreateTxError::TotalSpendTooLarge)
+    };
+
+    let mut fee = default_fee(1, num_outputs, 0).ok_or(error::CreateTxError::TotalSpendTooLarge)?;
+    for _ in 0..DEFAULT_FEE_SELECTION_ROUNDS {
+        let selected = select_inputs(spend_amount(fee)?)?;
+        let words = lustration_words(lustration_status, &selected);
+        let needed = default_fee(selected.len(), num_outputs, words)
+            .ok_or(error::CreateTxError::TotalSpendTooLarge)?;
+        let available: NativeCurrencyAmount = selected
+            .iter()
+            .map(InputCandidate::native_currency_amount)
+            .sum();
+        if needed <= fee || available >= spend_amount(needed)? {
+            return Ok((selected, needed));
+        }
+        fee = needed;
+    }
+
+    Err(error::CreateTxError::DefaultFeeUnsettled {
+        rounds: DEFAULT_FEE_SELECTION_ROUNDS,
+        fee,
+    })
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use macro_rules_attr::apply;
+    use neptune_consensus::block::emission::BURN_NAU_PER_WORD;
+    use neptune_consensus::block::emission::BURN_WORDS_PER_INPUT;
+    use neptune_consensus::block::emission::BURN_WORDS_PER_OUTPUT;
+    use neptune_consensus::block::emission::NOTIFICATION_WORDS_BOUND;
+    use neptune_consensus::proof_abstractions::tx_proving_capability::TxProvingCapability;
+    use neptune_primitives::block_height::BlockHeight;
+    use neptune_primitives::network::Network;
+    use neptune_wallet::address::generation_address::GenerationReceivingAddress;
+    use neptune_wallet::address::KeyType;
+    use neptune_wallet::address::ReceivingAddress;
+    use neptune_wallet::wallet_entropy::WalletEntropy;
+    use rand::rngs::StdRng;
+    use rand::RngExt;
+    use rand::SeedableRng;
+
+    use super::*;
+    use crate::application::config::cli_args;
+    use crate::state::wallet::wallet_status::SyncedUtxo;
+    use crate::tests::shared::globalstate::mock_genesis_global_state;
+    use crate::tests::shared::globalstate::state_with_premine_and_self_mined_blocks;
+    use crate::tests::shared_tokio_runtime;
+
+    /// The default fee for these counts, from the constants of the burn: the
+    /// inputs; the outputs and one change output, each with a notification
+    /// bound; the length word of the announcements; and the lustration words.
+    fn fee_from_constants(
+        inputs: usize,
+        outputs: usize,
+        lustration_words: usize,
+    ) -> NativeCurrencyAmount {
+        let [inputs, outputs, lustration_words] =
+            [inputs, outputs, lustration_words].map(|count| u64::try_from(count).unwrap());
+        let words = BURN_WORDS_PER_INPUT * inputs
+            + (BURN_WORDS_PER_OUTPUT + NOTIFICATION_WORDS_BOUND) * (outputs + 1)
+            + 1
+            + lustration_words;
+        NativeCurrencyAmount::from_nau(i128::from(words) * BURN_NAU_PER_WORD)
+    }
+
+    fn candidate(amount: NativeCurrencyAmount) -> InputCandidate {
+        let utxo = Utxo::new_native_currency(Digest::default(), amount);
+        InputCandidate {
+            synced_utxo: SyncedUtxo::new_unspent(
+                utxo,
+                0,
+                Digest::default(),
+                Digest::default(),
+                BlockHeight::genesis(),
+            ),
+            number_of_confirmations: 1,
+        }
+    }
+
+    /// Baryon (public test network, default fee): the default fee counts the
+    /// inputs, the outputs and one change output, a notification bound for
+    /// each output, the length word of the announcements and the lustration
+    /// words.
+    #[test]
+    fn default_fee_follows_the_counts() {
+        for inputs in [1, 2, 3, 10, 200] {
+            for outputs in [0, 1, 2, 5, 50] {
+                assert_eq!(
+                    Some(fee_from_constants(inputs, outputs, 0)),
+                    default_fee(inputs, outputs, 0),
+                    "{inputs} inputs, {outputs} outputs"
+                );
+            }
+        }
+
+        // One input, one output and the change: 50 + 2 * (5 + 400) + 1 words.
+        assert_eq!(
+            Some(NativeCurrencyAmount::from_nau(861 * BURN_NAU_PER_WORD)),
+            default_fee(1, 1, 0)
+        );
+        assert_eq!(Some(fee_from_constants(2, 1, 61)), default_fee(2, 1, 61));
+
+        assert_eq!(None, default_fee(usize::MAX, 1, 0));
+        assert_eq!(None, default_fee(1, usize::MAX, 0));
+    }
+
+    /// Baryon (public test network, default fee): the rounds of input
+    /// selection of the default fee, with a selector that the test scripts.
+    #[test]
+    fn default_fee_selects_again_until_its_inputs_are_paid_for() {
+        let fee_for = |inputs| fee_from_constants(inputs, 1, 0);
+        let outputs_amount = NativeCurrencyAmount::coins(10);
+        let one_nau = NativeCurrencyAmount::from_nau(1);
+
+        // A selection that covers the fee its own inputs need ends the rounds.
+        for (selection, fee) in [
+            (vec![candidate(NativeCurrencyAmount::coins(20))], fee_for(1)),
+            (
+                vec![
+                    candidate(NativeCurrencyAmount::coins(5)),
+                    candidate(NativeCurrencyAmount::coins(6)),
+                ],
+                fee_for(2),
+            ),
+        ] {
+            let mut requests = vec![];
+            let (selected, chosen) =
+                select_inputs_with_default_fee(outputs_amount, 1, None, |spend_amount| {
+                    requests.push(spend_amount);
+                    Ok(selection.clone())
+                })
+                .unwrap();
+            assert_eq!(selection.len(), selected.len());
+            assert_eq!(fee, chosen);
+            assert_eq!(vec![outputs_amount + fee_for(1)], requests);
+        }
+
+        // Inputs that cover the fee for one input but not the fee they need are
+        // selected again for that fee.
+        let short = vec![candidate(outputs_amount), candidate(fee_for(1))];
+        let enough = vec![candidate(outputs_amount), candidate(fee_for(2))];
+        let mut requests = vec![];
+        let (selected, fee) =
+            select_inputs_with_default_fee(outputs_amount, 1, None, |spend_amount| {
+                requests.push(spend_amount);
+                Ok(if requests.len() == 1 {
+                    short.clone()
+                } else {
+                    enough.clone()
+                })
+            })
+            .unwrap();
+        assert_eq!(2, selected.len());
+        assert_eq!(fee_for(2), fee);
+        assert_eq!(
+            vec![outputs_amount + fee_for(1), outputs_amount + fee_for(2)],
+            requests
+        );
+
+        // Inputs too small to pay their own burn never settle the fee.
+        let mut dust = vec![candidate(outputs_amount)];
+        let unsettled = select_inputs_with_default_fee(outputs_amount, 1, None, |_| {
+            dust.push(candidate(one_nau));
+            Ok(dust.clone())
+        });
+        assert_eq!(
+            Err(error::CreateTxError::DefaultFeeUnsettled {
+                rounds: DEFAULT_FEE_SELECTION_ROUNDS,
+                fee: fee_for(DEFAULT_FEE_SELECTION_ROUNDS + 1),
+            }),
+            unsettled.map(|(_, fee)| fee)
+        );
+
+        // A wallet that cannot cover the outputs gets its inputs and the fee
+        // they need back, and the transaction details builder reports the
+        // shortfall.
+        let (selected, fee) = select_inputs_with_default_fee(outputs_amount, 1, None, |_| {
+            Ok(vec![candidate(NativeCurrencyAmount::coins(5))])
+        })
+        .unwrap();
+        assert_eq!(1, selected.len());
+        assert_eq!(fee_for(1), fee);
+
+        // The selector's errors pass through.
+        assert_eq!(
+            Err(error::CreateTxError::RequiresLustration),
+            select_inputs_with_default_fee(outputs_amount, 1, None, |_| {
+                Err(error::CreateTxError::RequiresLustration)
+            })
+            .map(|(_, fee)| fee)
+        );
+    }
+
+    /// Baryon (public test network, default fee): on the test network, a
+    /// wallet funded by mock blocks pays without a fee, from one input and
+    /// from several. Each transaction pays exactly the default fee of the
+    /// inputs it spends, which pays the burn of its weight; and each payment
+    /// derives one change key. The Baryon networks have no lustration
+    /// (docs/design/emission.md, 5.3): the payments do not accept
+    /// lustrations, spend coins of the chain's earliest blocks, and carry no
+    /// lustration announcement.
+    #[apply(shared_tokio_runtime)]
+    async fn a_payment_without_a_fee_pays_its_burn_on_the_baryon_test_network() {
+        let network = Network::BaryonTestnetMock;
+        let mut rng = StdRng::seed_from_u64(45);
+        let mut alice = state_with_premine_and_self_mined_blocks(
+            cli_args::Args::default_with_network(network),
+            rng.random::<[Digest; 3]>(),
+        )
+        .await;
+        let timestamp =
+            alice.lock_guard().await.chain.tip().header().timestamp + Timestamp::hours(1);
+
+        // A small amount takes one input. The largest spendable coin cannot
+        // pay for itself and a fee, so the second payment takes several.
+        for least_inputs in [1, 2] {
+            let largest_coin = TransactionInitiator::from(alice.clone())
+                .input_candidates(timestamp)
+                .await
+                .iter()
+                .map(InputCandidate::native_currency_amount)
+                .max()
+                .unwrap();
+            let amount = if least_inputs == 1 {
+                NativeCurrencyAmount::coins(1)
+            } else {
+                largest_coin
+            };
+            let recipient: ReceivingAddress =
+                GenerationReceivingAddress::derive_from_seed(rng.random()).into();
+            let change_keys = alice
+                .lock_guard()
+                .await
+                .wallet_state
+                .key_counter(KeyType::ViewingAddress);
+
+            let accept_lustrations = false;
+            let artifacts = alice
+                .api_mut()
+                .tx_sender_mut()
+                .send(
+                    vec![(recipient, amount)],
+                    ChangePolicy::default(),
+                    None,
+                    timestamp,
+                    accept_lustrations,
+                )
+                .await
+                .unwrap();
+
+            let kernel = &artifacts.transaction.kernel;
+            assert!(kernel.inputs.len() >= least_inputs);
+            assert!(!kernel
+                .announcements
+                .iter()
+                .any(|announcement| announcement.looks_like_lustration()));
+            assert_eq!(fee_from_constants(kernel.inputs.len(), 1, 0), kernel.fee);
+            assert!(emission::tx_pays_its_burn(network, kernel));
+            assert_eq!(
+                change_keys + 1,
+                alice
+                    .lock_guard()
+                    .await
+                    .wallet_state
+                    .key_counter(KeyType::ViewingAddress)
+            );
+        }
+    }
+
+    /// Baryon (public test network, default fee): without a fee, a payment
+    /// on an upstream network and a transparent transaction get an error that
+    /// asks for a fee, before any change key is derived.
+    #[apply(shared_tokio_runtime)]
+    async fn a_payment_without_a_fee_is_refused_where_there_is_no_default_fee() {
+        for (network, transparent) in [(Network::Main, false), (Network::BaryonTestnetMock, true)] {
+            let mut cli = cli_args::Args::default_with_network(network);
+            if !network.use_mock_proof() {
+                cli.tx_proving_capability = Some(TxProvingCapability::ProofCollection);
+            }
+            let alice = mock_genesis_global_state(2, WalletEntropy::new_random(), cli).await;
+            let change_keys = alice
+                .lock_guard()
+                .await
+                .wallet_state
+                .key_counter(KeyType::ViewingAddress);
+
+            let recipient: ReceivingAddress =
+                GenerationReceivingAddress::derive_from_seed(Digest::default()).into();
+            let result = TransactionInitiator::from(alice.clone())
+                .construct_transaction_mutable_state(
+                    vec![(recipient, NativeCurrencyAmount::coins(1))],
+                    ChangePolicy::default(),
+                    None,
+                    network.launch_date() + Timestamp::days(1),
+                    transparent,
+                    InputSelectionPolicy::default(),
+                )
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(error::SendError::Tx(error::CreateTxError::FeeRequired))
+                ),
+                "{network}"
+            );
+            assert_eq!(
+                change_keys,
+                alice
+                    .lock_guard()
+                    .await
+                    .wallet_state
+                    .key_counter(KeyType::ViewingAddress)
+            );
+        }
     }
 }

@@ -1,3 +1,5 @@
+<!-- Modified by the Baryon project, 2026: a note that the Baryon networks have no lustration, so rules 2.m to 2.s of the incremental validity differ there. -->
+
 # Block
 
 A block kernel consists of a header, body, and an appendix.
@@ -80,6 +82,8 @@ A block is incrementally valid, relative to a predecessor block, iff (all of):
      - u) From HardforkDelta onwards, the transaction is not retired: no retirement announcement carries a retirement timestamp earlier than the block timestamp.
      - w) From SoftforkEpsilon onwards, the leaf proofs beneath the SWBF update claim total at least the work floor, 2^23 padded rows on main net.
      - x) From SoftforkEpsilon onwards, the SWBF update claim covers exactly the transaction's inputs, by count and by its commitment to their index sets, and the mutator set it outputs, hash and inactive-SWBF peaks, is the one after all removals have been applied (rule e).
+
+**Note (Baryon):** this page describes the rules of Neptune's networks. On the Baryon networks (`baryon` and `baryon-testnet-mock`) there is no lustration: items n) to s) of rule 2 do not apply, and item m) instead requires the six words of the proof-of-work data that hold the lustration status on Neptune's networks to be zero in every block. The Baryon variant of the claim that the predecessor is valid (`PredecessorIsValid`) applies the same rules to the predecessor.
 
 ### C: Mmr Membership
 

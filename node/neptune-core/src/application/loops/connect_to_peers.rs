@@ -1,3 +1,8 @@
+// Modified by the Baryon project, 2026: on the Baryon networks, which have no
+// legacy listener, the precheck refuses every legacy connection, and an
+// incoming legacy handshake must carry the node's chain tag
+// (docs/design/test-network.md).
+
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::net::IpAddr;
@@ -115,6 +120,13 @@ pub(crate) fn precheck_incoming_connection_is_allowed(
 
     if cli.disallow_all_incoming_peer_connections() {
         debug!("Rejecting incoming connection because all incoming connections are disallowed");
+        return false;
+    }
+
+    // Baryon: the Baryon networks have no legacy listener, so nothing should
+    // arrive here; refuse it all the same (docs/design/test-network.md).
+    if cli.network.is_baryon_family() {
+        debug!("Rejecting incoming legacy connection: the Baryon networks have no legacy listener");
         return false;
     }
 
@@ -352,6 +364,14 @@ where
         peer_network == own_network,
         "Cannot connect with {peer_address}: \
         Peer runs {peer_network}, this client runs {own_network}."
+    );
+
+    // Baryon: the legacy path does not call `HandshakeData::validate`, so the
+    // chain tag is checked here too, behind the precheck that refuses every
+    // legacy connection on the Baryon networks (docs/design/test-network.md).
+    ensure!(
+        !own_network.is_baryon_family() || own_handshake_data.chain_tag_matches(&peer_handshake),
+        "Cannot connect with {peer_address}: its chain tag differs from ours or is missing."
     );
 
     // Check if incoming connection is allowed
@@ -618,9 +638,25 @@ mod tests {
         system_time_diff_seconds(now, and_now);
     }
 
+    /// Baryon: on the Baryon networks the precheck refuses every legacy
+    /// connection, even one that upstream's rules would allow.
+    #[test]
+    fn baryon_precheck_refuses_legacy_connections() {
+        let socket_address = get_dummy_socket_address(0);
+        for network in [Network::Baryon, Network::BaryonTestnetMock] {
+            let cli = cli_args::Args::default_with_network(network);
+            assert!(
+                !precheck_incoming_connection_is_allowed(&cli, socket_address.ip()),
+                "{network}"
+            );
+        }
+    }
+
     #[test]
     fn precheck_incoming_connection_is_allowed_test() {
-        let mut cli = cli_args::Args::default();
+        // Baryon: upstream's rules, on upstream's main net; the default
+        // network is the Baryon test network, where the precheck refuses all.
+        let mut cli = cli_args::Args::default_with_network(Network::Main);
         let socket_address = get_dummy_socket_address(0);
 
         assert!(
@@ -991,6 +1027,61 @@ mod tests {
         )
         .await;
         assert!(answer.is_err(), "bad network must result in error");
+
+        Ok(())
+    }
+
+    /// Baryon: on the Baryon networks the legacy path refuses a peer whose
+    /// chain tag differs from the node's or is missing, after the network
+    /// check (docs/design/test-network.md).
+    #[traced_test]
+    #[apply(shared_tokio_runtime)]
+    async fn incoming_connection_fails_on_another_chain_tag_on_baryon() -> Result<()> {
+        let network = Network::BaryonTestnetMock;
+        let own_handshake = get_dummy_handshake_data_for_genesis(network);
+        assert!(own_handshake.chain_tag().is_some());
+        for extra_data in [
+            HandshakeData::extra_data_with_chain_tag(true, None, Some("0123456789abcdef")),
+            HandshakeData::extra_data(true, None),
+        ] {
+            let mut other_handshake = get_dummy_handshake_data_for_genesis(network);
+            other_handshake.extra_data = extra_data;
+            assert!(!own_handshake.chain_tag_matches(&other_handshake));
+            let mock = Builder::new()
+                .read(&to_bytes(&PeerMessage::Handshake {
+                    magic_value: *MAGIC_STRING_REQUEST,
+                    data: Box::new(other_handshake),
+                })?)
+                .write(&to_bytes(&PeerMessage::Handshake {
+                    magic_value: *MAGIC_STRING_RESPONSE,
+                    data: Box::new(own_handshake),
+                })?)
+                .build();
+
+            let (
+                _peer_broadcast_tx,
+                from_main_rx_clone,
+                to_main_tx,
+                _to_main_rx1,
+                _,
+                _,
+                state,
+                _hsd,
+            ) = get_test_genesis_setup(0, cli_args::Args::default_with_network(network)).await?;
+
+            let answer = answer_peer_inner(
+                mock,
+                state,
+                get_dummy_socket_address(0),
+                from_main_rx_clone,
+                to_main_tx,
+                own_handshake,
+                None,
+            )
+            .await;
+            let error = answer.expect_err("another chain tag must result in error");
+            assert!(error.to_string().contains("chain tag"), "{error}");
+        }
 
         Ok(())
     }

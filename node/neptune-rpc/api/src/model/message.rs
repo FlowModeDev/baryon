@@ -1,4 +1,9 @@
+// Modified by the Baryon project, 2026: the request, the response and the
+// model of `emissionStatus` (docs/design/emission.md, 5.4); the fee of a send
+// request is optional (public test network, default fee).
+
 use multiaddr::Multiaddr;
+use neptune_consensus::block::emission::EmissionStatus;
 use neptune_primitives::timestamp::Timestamp;
 use neptune_wallet::address::KeyType;
 use serde::Deserialize;
@@ -348,6 +353,95 @@ pub struct BurnedSupplyResponse {
     pub amount: RpcNativeCurrencyAmount,
 }
 
+/// Baryon (docs/design/emission.md, 5.4).
+#[derive(Clone, Copy, Debug, Serialize_tuple, Deserialize_tuple)]
+#[serde(rename_all = "camelCase")]
+pub struct EmissionStatusRequest {}
+
+/// Baryon (docs/design/emission.md, 5.4).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmissionStatusResponse {
+    /// `None` off the Baryon networks and where the tip's pool does not
+    /// decode.
+    pub status: Option<RpcEmissionStatus>,
+}
+
+/// Baryon: the emission figures after the tip, as the node's
+/// `EmissionStatus` gives them (docs/design/emission.md, 5.4). Amounts are
+/// in nau.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcEmissionStatus {
+    /// The height of the tip.
+    pub height: RpcBlockHeight,
+
+    /// The pool `P_h` after the tip.
+    pub emission_pool: RpcNativeCurrencyAmount,
+
+    /// `M(h)`: what the halving schedule has issued up to the tip.
+    pub scheduled_issuance: RpcNativeCurrencyAmount,
+
+    /// `M(h) - P_h`: coins claimed by coinbases minus coins burned. Signed.
+    pub net_issued: RpcNativeCurrencyAmount,
+
+    /// The cap on everything the schedule issues.
+    pub emission_cap: RpcNativeCurrencyAmount,
+
+    /// The subsidy of the next block.
+    pub next_subsidy: RpcNativeCurrencyAmount,
+
+    /// What the pool releases to the next block.
+    pub next_pool_release: RpcNativeCurrencyAmount,
+
+    /// The largest coinbase of the next block.
+    pub next_max_coinbase: RpcNativeCurrencyAmount,
+
+    /// The height of the next change of the subsidy; `None` once it is zero.
+    pub next_subsidy_change_height: Option<RpcBlockHeight>,
+
+    /// Whether the network's proofs are mocked: nothing attests figures from
+    /// such a network.
+    pub proofs_mocked: bool,
+
+    /// The burn per word of weight.
+    pub burn_nau_per_word: RpcNativeCurrencyAmount,
+
+    /// The weight of a block that burns nothing.
+    pub burn_free_words: u64,
+
+    /// Words of burn weight per input.
+    pub burn_words_per_input: u64,
+
+    /// Words of burn weight per output.
+    pub burn_words_per_output: u64,
+
+    /// The pool releases its amount divided by this, rounded down, per block.
+    pub pool_release_divisor: u64,
+}
+
+impl From<EmissionStatus> for RpcEmissionStatus {
+    fn from(status: EmissionStatus) -> Self {
+        Self {
+            height: status.height,
+            emission_pool: status.emission_pool.into(),
+            scheduled_issuance: status.scheduled_issuance.into(),
+            net_issued: status.net_issued.into(),
+            emission_cap: status.emission_cap.into(),
+            next_subsidy: status.next_subsidy.into(),
+            next_pool_release: status.next_pool_release.into(),
+            next_max_coinbase: status.next_max_coinbase.into(),
+            next_subsidy_change_height: status.next_subsidy_change_height,
+            proofs_mocked: status.proofs_mocked,
+            burn_nau_per_word: status.burn_nau_per_word.into(),
+            burn_free_words: status.burn_free_words,
+            burn_words_per_input: status.burn_words_per_input,
+            burn_words_per_output: status.burn_words_per_output,
+            pool_release_divisor: status.pool_release_divisor,
+        }
+    }
+}
+
 /* wallet */
 #[derive(Clone, Debug, Serialize_tuple, Deserialize_tuple)]
 #[serde(rename_all = "camelCase")]
@@ -543,7 +637,10 @@ pub struct CountSentTransactionsAtBlockResponse {
 #[serde(rename_all = "camelCase")]
 pub struct SendRequest {
     pub amount: RpcNativeCurrencyAmount,
-    pub fee: RpcNativeCurrencyAmount,
+    /// Baryon: `null` lets the node pay the least fee that covers the burn of
+    /// the transaction's weight, on the Baryon networks only. A request with a
+    /// fee reads as before.
+    pub fee: Option<RpcNativeCurrencyAmount>,
     pub to_address: String,
     pub min_input_confirmations: Option<usize>,
     pub max_num_inputs: Option<usize>,
@@ -878,4 +975,38 @@ pub struct RpcNetworkOverview {
 #[serde(rename_all = "camelCase")]
 pub struct NetworkOverviewResponse {
     pub network_overview: RpcNetworkOverview,
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use neptune_consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
+
+    use super::*;
+
+    /// Baryon (public test network, default fee): a send request with a fee,
+    /// as older clients send it, reads as before; one whose fee is `null` asks
+    /// the node for its default fee.
+    #[test]
+    fn a_send_request_reads_with_and_without_a_fee() {
+        let request = |fee: &str| {
+            serde_json::from_str::<SendRequest>(&format!(
+                r#"["5", {fee}, "an address", null, null, null, null, null, false]"#
+            ))
+            .unwrap()
+        };
+
+        assert_eq!(
+            Some(RpcNativeCurrencyAmount(NativeCurrencyAmount::from_nau(7))),
+            request(r#""7""#).fee
+        );
+
+        let without_fee = request("null");
+        assert_eq!(None, without_fee.fee);
+        let json = serde_json::to_string(&without_fee).unwrap();
+        assert_eq!(
+            None,
+            serde_json::from_str::<SendRequest>(&json).unwrap().fee
+        );
+    }
 }

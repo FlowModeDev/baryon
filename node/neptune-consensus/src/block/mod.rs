@@ -10,7 +10,20 @@
 // checked and kept within the cap (rule 2.z), and the guesser's reward, and so
 // the mutator set after a block, is the fee minus the burn
 // (docs/design/emission.md, 2.3 and 4.2); a claim's output is read in the
-// layout of the network's variant, which carries the parent's pool.
+// layout of the network's variant, which carries the parent's pool; the
+// guesser's share takes the parent's pool from `emission::parent_pool_of`, and
+// the upstream supply helpers say that they describe Neptune's networks only
+// (docs/design/emission.md, 5.4); the Baryon networks have no lustration,
+// so the lustration rules 2.m to 2.s run only where the network has it and,
+// on the Baryon networks, rule 2.m requires the six words of the lustration
+// status to be zero (docs/design/emission.md, 5.3);
+// it carries upstream neptune-core's fix 6850a17d of 2026-12-09, an error for
+// a negative lustration amount, from after v0.21.0;
+// added the modules `chain_tag` and `difficulty_rule`: rule 0.e takes the
+// expected difficulty from `difficulty_rule`, which the header check and the
+// guesser share, and on the Baryon networks it refuses a block dated before
+// its parent also where the field sum of rule 0.d wraps around
+// (docs/design/test-network.md).
 
 pub mod block_appendix;
 pub mod block_body;
@@ -20,6 +33,8 @@ mod block_height_tests;
 pub mod block_kernel;
 pub mod block_transaction;
 pub mod block_validation_error;
+pub mod chain_tag;
+pub mod difficulty_rule;
 pub mod emission;
 pub mod guesser_receiver_data;
 pub mod mutator_set_update;
@@ -50,7 +65,6 @@ use neptune_mutator_set::removal_record::removal_record_list::RemovalRecordList;
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::block_height::BLOCKS_PER_GENERATION;
 use neptune_primitives::block_height::NUM_BLOCKS_SKIPPED_BECAUSE_REBOOT;
-use neptune_primitives::difficulty_control::difficulty_control;
 use neptune_primitives::difficulty_control::Difficulty;
 use neptune_primitives::difficulty_control::ProofOfWork;
 use neptune_primitives::mast_hash::HasDiscriminant;
@@ -956,18 +970,31 @@ impl Block {
         }
 
         // 0.e)
-        let expected_difficulty =
-            if Self::should_reset_difficulty(network, self.header().timestamp, parent.timestamp) {
-                network.genesis_difficulty()
-            } else {
-                difficulty_control(
-                    self.header().timestamp,
-                    parent.timestamp,
-                    parent.difficulty,
-                    network.target_block_interval(),
-                    parent_height,
-                )
-            };
+        // Baryon: the expected difficulty comes from `difficulty_rule`, which
+        // the header check and the guesser share. It gives none to a block
+        // that rule 0.d refuses above, and none to a block dated before a
+        // parent whose timestamp lies so close to the field's modulus that
+        // the field sum of rule 0.d wraps around. The Baryon networks refuse
+        // that block too; upstream's networks keep what upstream computed for
+        // it (docs/design/test-network.md).
+        let expected_difficulty = match Self::difficulty_required_by_rule_0e(
+            network,
+            self.header().timestamp,
+            parent.timestamp,
+            parent.difficulty,
+            parent_height,
+        ) {
+            Some(difficulty) => difficulty,
+            None if network.is_baryon_family() => {
+                return Err(BlockValidationError::MinimumBlockTime);
+            }
+            None => difficulty_rule::DifficultyParameters::of(network).difficulty_ignoring_order(
+                self.header().timestamp,
+                parent.timestamp,
+                parent.difficulty,
+                parent_height,
+            ),
+        };
 
         let new_difficulty = self.kernel.header.difficulty;
         if new_difficulty != expected_difficulty {
@@ -1049,8 +1076,12 @@ impl Block {
             )?;
         }
 
+        // Baryon: rules 2.m to 2.s run only on a network with lustration. On
+        // the Baryon networks, which have none, 2.m is the check in
+        // `solo_validate_without_proof` that the six words of the status are
+        // zero (docs/design/emission.md, 5.3).
         let first_lustration_block = ConsensusRuleSet::first_lustration_block(network);
-        if new_height >= first_lustration_block {
+        if first_lustration_block.is_some_and(|first| new_height >= first) {
             let last_aocl_leaf_index = self.body().max_aocl_leaf_index();
             let transparency_rule =
                 ConsensusRuleSet::lustration_rule(network, new_height, last_aocl_leaf_index)
@@ -1116,10 +1147,12 @@ impl Block {
                     let Some(expected_counter) =
                         parent.counter.checked_sub(&verified_lustrated_amt)
                     else {
+                        let difference = parent
+                            .counter
+                            .to_nau()
+                            .saturating_sub(verified_lustrated_amt.to_nau());
                         return Err(BlockValidationError::NegativeLustrationCounter {
-                            got: -verified_lustrated_amt
-                                .checked_sub(&parent.counter)
-                                .expect("subtracting smaller amount from bigger amount"),
+                            got: NativeCurrencyAmount::from_nau(difference),
                         });
                     };
 
@@ -1339,10 +1372,21 @@ impl Block {
 
         // 2.m) only the part that reads this block's own counter. Whether the
         // counter evolved legally from the parent's cannot be judged here.
-        if height >= ConsensusRuleSet::first_lustration_block(network)
-            && self.header().pow.lustration_status().is_err()
-        {
-            return Err(BlockValidationError::BadLustrationCounterEncoding);
+        // Baryon: on a network without lustration, the six words of the status
+        // must be zero at every height (docs/design/emission.md, 5.3).
+        match ConsensusRuleSet::first_lustration_block(network) {
+            Some(first_lustration_block) => {
+                if height >= first_lustration_block
+                    && self.header().pow.lustration_status().is_err()
+                {
+                    return Err(BlockValidationError::BadLustrationCounterEncoding);
+                }
+            }
+            None => {
+                if !self.header().pow.lustration_words_are_zero() {
+                    return Err(BlockValidationError::BadLustrationCounterEncoding);
+                }
+            }
         }
 
         // 2.u)
@@ -1460,6 +1504,27 @@ impl Block {
         };
         let elapsed_interval = current_block_timestamp - previous_block_timestamp;
         elapsed_interval >= reset_interval
+    }
+
+    /// Baryon: the difficulty that rule 0.e requires of a block dated
+    /// `timestamp` after a parent dated `parent_timestamp`, of difficulty
+    /// `parent_difficulty`, at height `parent_height`; `None` for a block that
+    /// rule 0.d refuses. It is [`difficulty_rule::expected_difficulty`], which
+    /// the header check and the guesser share (docs/design/test-network.md).
+    pub fn difficulty_required_by_rule_0e(
+        network: Network,
+        timestamp: Timestamp,
+        parent_timestamp: Timestamp,
+        parent_difficulty: Difficulty,
+        parent_height: BlockHeight,
+    ) -> Option<Difficulty> {
+        difficulty_rule::expected_difficulty(
+            network,
+            timestamp,
+            parent_timestamp,
+            parent_difficulty,
+            parent_height,
+        )
     }
 
     /// Determine whether the proof-of-work puzzle was solved correctly.
@@ -1740,15 +1805,9 @@ impl Block {
             .map_err(|_| BlockValidationError::BadEmissionPoolEncoding)?;
         let burn = emission::block_burn(kernel).ok_or(BlockValidationError::BurnNotCovered)?;
         let coinbase = kernel.coinbase.unwrap_or_default();
-        let parent_pool = pool
-            .to_nau()
-            .checked_sub(block_subsidy.to_nau())
-            .and_then(|nau| nau.checked_sub(burn.to_nau()))
-            .and_then(|nau| nau.checked_add(coinbase.to_nau()))
-            .filter(|nau| *nau >= 0)
+        let parent_pool = emission::parent_pool_of(network, height, pool, burn, coinbase)
             .ok_or(BlockValidationError::EmissionPoolMismatch)?;
-        let claimable =
-            emission::max_coinbase(network, height, NativeCurrencyAmount::from_nau(parent_pool));
+        let claimable = emission::max_coinbase(network, height, parent_pool);
         if claimable.is_zero() {
             return Ok(if guesser_reward.is_zero() {
                 0.0
@@ -1796,6 +1855,10 @@ impl Block {
 
     /// Compute the total supply of coins that were liquid immediately after
     /// being mined.
+    ///
+    /// Baryon: Neptune's networks only; the Baryon figures come from
+    /// [`emission::scheduled_supply`] and the node's totals
+    /// (docs/design/emission.md, 5.4).
     pub fn mined_immediately_liquid_supply(current_height: BlockHeight) -> NativeCurrencyAmount {
         Self::mined_supply(current_height).half()
     }
@@ -1810,6 +1873,8 @@ impl Block {
     /// in effect. In practice, the time-locks are released at a timestamp (not
     /// a block height) and that timestamp does not need  to coincide with
     /// exactly one full generation since the block was mined.
+    ///
+    /// Baryon: Neptune's networks only, as [`Self::mined_supply`].
     pub fn mined_timelocked_and_released_supply(
         current_height: BlockHeight,
     ) -> NativeCurrencyAmount {
@@ -1830,6 +1895,11 @@ impl Block {
     ///
     /// This number is computed via arithmetic and geometric sums, implicitly
     /// assuming that the miners rationally mint the maximum allowable coinbase.
+    ///
+    /// Baryon: Neptune's networks only. It counts the offset of Neptune's
+    /// restart, which the Baryon schedule does not have; the Baryon figures
+    /// come from [`emission::scheduled_supply`] and the node's totals
+    /// (docs/design/emission.md, 5.4).
     pub fn mined_supply(current_height: BlockHeight) -> NativeCurrencyAmount {
         // The first generation is special because of the genesis block and
         // because of the skipped blocks due to reboot.
@@ -3819,5 +3889,185 @@ pub(crate) mod tests {
         let reward = block.body().total_guesser_reward(network).unwrap();
         let expected = reward.to_nau_f64() / claimable.to_nau_f64();
         assert_eq!(Ok(expected), block.relative_guesser_reward(network));
+    }
+
+    /// Baryon: the guesser's share fails as the block's validation would,
+    /// with the error of each figure it cannot compute.
+    #[test]
+    fn baryon_relative_guesser_reward_errors() {
+        let network = Network::Baryon;
+        let genesis = Block::genesis(network);
+        let parent = invalid_empty_block(&genesis, network);
+
+        // A pool that does not decode.
+        let mut spoiled = child_with_coinbase(&parent, None, network);
+        spoil_emission_pool(&mut spoiled);
+        assert_eq!(
+            Err(BlockValidationError::BadEmissionPoolEncoding),
+            spoiled.relative_guesser_reward(network)
+        );
+
+        // A fee that does not cover the burn.
+        let burn = burn_of_heavy_block(network);
+        let short = heavy_block(network, NativeCurrencyAmount::from_nau(burn.to_nau() - 1));
+        assert_eq!(
+            Err(BlockValidationError::BurnNotCovered),
+            short.relative_guesser_reward(network)
+        );
+
+        // A pool that would need a negative parent: the block claims nothing
+        // and burns nothing, so its pool must be at least its subsidy.
+        let mut short_of_the_subsidy = child_with_coinbase(&parent, None, network);
+        let subsidy = Block::block_subsidy(network, short_of_the_subsidy.header().height);
+        short_of_the_subsidy
+            .set_header_emission_pool(NativeCurrencyAmount::from_nau(subsidy.to_nau() - 1));
+        assert_eq!(
+            Err(BlockValidationError::EmissionPoolMismatch),
+            short_of_the_subsidy.relative_guesser_reward(network)
+        );
+    }
+
+    /// Baryon: a block on block 1 that spends two inputs of the network's
+    /// batch 0, with no lustration announcement, and its parent, block 1.
+    /// The block follows its parent by the target interval, so that the
+    /// difficulty reset of the mock-proof network does not apply.
+    fn baryon_block_spending_batch_zero(network: Network) -> (Block, Block) {
+        use crate::transaction::test_helpers::make_mock_transaction_with_mutator_set_hash_and_timestamp;
+        use crate::transaction::transparent_input::TransparentInput;
+        use crate::transaction::utxo::Utxo;
+
+        let parent = invalid_empty_block(&Block::genesis(network), network);
+        let after_parent = parent.mutator_set_accumulator_after(network).unwrap();
+        let num_leafs = after_parent.aocl.num_leafs();
+        assert!(
+            num_leafs >= 2,
+            "the chain must have two AOCL leafs to spend"
+        );
+
+        // The last two leafs of the AOCL: they exist, and their index sets lie
+        // in the active window, so their removal records need no chunks.
+        let inputs = vec![num_leafs - 1, num_leafs - 2]
+            .into_iter()
+            .map(|aocl_leaf_index| {
+                let input = TransparentInput {
+                    utxo: Utxo::new(
+                        Digest::default(),
+                        NativeCurrencyAmount::coins(1).to_native_coins(),
+                    ),
+                    aocl_leaf_index,
+                    sender_randomness: Digest::default(),
+                    receiver_preimage: Digest::default(),
+                };
+                RemovalRecord {
+                    absolute_indices: input.absolute_index_set(),
+                    target_chunks: ChunkDictionary::empty(),
+                }
+            })
+            .collect_vec();
+        for input in &inputs {
+            assert!(after_parent.can_remove(input));
+            assert_eq!(
+                0,
+                input.absolute_indices.aocl_range().unwrap().0,
+                "the input's AOCL range starts at leaf zero"
+            );
+        }
+
+        let timestamp = parent.header().timestamp + network.target_block_interval();
+        let transaction = make_mock_transaction_with_mutator_set_hash_and_timestamp(
+            inputs,
+            vec![],
+            after_parent.hash(),
+            timestamp,
+        );
+        let mut block = Block::block_template_invalid_proof(
+            &parent,
+            BlockTransaction::upgrade(transaction),
+            timestamp,
+            None,
+            network,
+        );
+        block.set_appendix(BlockAppendix::new(BlockAppendix::mock_consensus_claims(
+            block.body(),
+            &parent,
+            network,
+        )));
+        (parent, block)
+    }
+
+    /// Baryon (docs/design/emission.md, 5.3): the Baryon networks have no
+    /// lustration. A block that spends inputs of batch 0, which upstream's
+    /// rules make lustrate, needs no lustration announcement: it passes every
+    /// native rule, alone and on its parent.
+    #[test]
+    fn baryon_block_spending_batch_zero_needs_no_lustration() {
+        for network in [Network::BaryonTestnetMock, Network::Baryon] {
+            let (parent, block) = baryon_block_spending_batch_zero(network);
+            let now = block.header().timestamp;
+            let kernel = &block.body().transaction_kernel;
+            assert!(kernel.announcements.is_empty(), "{network}");
+
+            // Under the threshold that block 1 sets on an upstream network,
+            // these inputs must lustrate.
+            assert_eq!(
+                Err(TransactionLustrationError::MissingLustrationAnnouncement),
+                kernel.verified_lustration_amount(parent.body().max_aocl_leaf_index(), true),
+                "{network}"
+            );
+
+            assert!(block.header().pow.lustration_words_are_zero(), "{network}");
+            assert_eq!(
+                Ok(()),
+                block.solo_validate_without_proof(now, network),
+                "{network}"
+            );
+            assert_eq!(
+                Ok(()),
+                block.validate_without_proof(&parent, now, network),
+                "{network}"
+            );
+        }
+    }
+
+    /// Baryon (rule 2.m, docs/design/emission.md, 5.3): each of the six words
+    /// of the lustration status, set to 1 or to 2^32, makes a block invalid
+    /// with the encoding error, alone and on its parent.
+    #[test]
+    fn baryon_block_with_a_non_zero_lustration_word_is_rejected_2m() {
+        use crate::block::pow::POW_MEMORY_TREE_HEIGHT;
+
+        let network = Network::BaryonTestnetMock;
+        let (parent, block) = baryon_block_spending_batch_zero(network);
+        let now = block.header().timestamp;
+        let refused = Err(BlockValidationError::BadLustrationCounterEncoding);
+        for position in 0..6 {
+            for word in [1u64, 1 << 32] {
+                // Words 0 to 4 fill the second-to-last digest of path a; word
+                // 5 opens the last digest, ahead of the pool.
+                let (digest, index) = if position < Digest::LEN {
+                    (POW_MEMORY_TREE_HEIGHT - 2, position)
+                } else {
+                    (POW_MEMORY_TREE_HEIGHT - 1, 0)
+                };
+                let mut pow = block.header().pow;
+                let mut words = pow.path_a[digest].values();
+                words[index] = bfe!(word);
+                pow.path_a[digest] = Digest::new(words);
+                let mut spoiled = block.clone();
+                spoiled.set_header_pow(pow);
+                assert!(!spoiled.header().pow.lustration_words_are_zero());
+
+                assert_eq!(
+                    refused,
+                    spoiled.solo_validate_without_proof(now, network),
+                    "word {position} set to {word}"
+                );
+                assert_eq!(
+                    refused,
+                    spoiled.validate_without_proof(&parent, now, network),
+                    "word {position} set to {word}"
+                );
+            }
+        }
     }
 }

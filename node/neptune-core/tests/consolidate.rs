@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the test gives `send` its fee, which
+// is now optional (public test network, default fee).
+
 mod common;
 
 use common::genesis_node::GenesisNode;
@@ -405,7 +408,7 @@ pub async fn can_spend_consolidated_utxos() {
         .send(
             vec![(an_address, balance_after.confirmed_total)],
             Default::default(),
-            NativeCurrencyAmount::zero(),
+            Some(NativeCurrencyAmount::zero()),
             Timestamp::now() + Timestamp::months(77),
             accept_lustrations,
         )

@@ -1,5 +1,6 @@
 // Modified by the Baryon project, 2026: the mutator set after a
-// block takes the network (docs/design/emission.md, 2.3).
+// block takes the network (docs/design/emission.md, 2.3); the tests give
+// `send` its fee, which is now optional (public test network, default fee).
 
 //! End-to-end scenarios for the transaction-chaining pipeline, on a connected
 //! regtest cluster with mock proofs so that no real proving is needed.
@@ -94,7 +95,7 @@ pub async fn bob_pays_charlie_with_unconfirmed_funds_from_alice() -> anyhow::Res
         .send(
             vec![(bob_address, alice_to_bob_amount)],
             Default::default(),
-            alice_fee,
+            Some(alice_fee),
             Timestamp::now(),
             accept_lustrations,
         )
@@ -237,7 +238,7 @@ pub async fn bob_pays_charlie_with_a_shared_link_transaction() -> anyhow::Result
         .send(
             vec![(bob_address, NativeCurrencyAmount::coins(5))],
             Default::default(),
-            NativeCurrencyAmount::coins(1),
+            Some(NativeCurrencyAmount::coins(1)),
             Timestamp::now(),
             true,
         )
@@ -388,7 +389,7 @@ pub async fn stranded_link_transaction_is_updated_to_the_new_tip() -> anyhow::Re
         .send(
             vec![(bob_address, NativeCurrencyAmount::coins(5))],
             Default::default(),
-            NativeCurrencyAmount::coins(1),
+            Some(NativeCurrencyAmount::coins(1)),
             Timestamp::now(),
             true,
         )

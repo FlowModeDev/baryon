@@ -1,5 +1,7 @@
 // Modified by the Baryon project, 2026: the subsidy of an epoch
-// with the generation offset as a parameter (docs/design/emission.md, 1.4).
+// with the generation offset as a parameter (docs/design/emission.md, 1.4);
+// the lustration fields are zero and unused on the Baryon networks
+// (docs/design/emission.md, 5.3).
 
 use neptune_primitives::block_height::BlockHeight;
 use neptune_primitives::block_height::BLOCKS_PER_GENERATION;
@@ -65,11 +67,18 @@ pub struct Epoch {
 
     /// The value the lustration counter started from; no block's counter may
     /// exceed it.
+    ///
+    /// Baryon: zero and unused on the Baryon networks, which have no
+    /// lustration. The field stays, since the program reads the epoch's
+    /// fields by their offsets.
     pub lustration_counter_initial: NativeCurrencyAmount,
 
     /// Whether the epoch's first block resets the lustration status, to the
     /// initial counter and its own last AOCL leaf index as the threshold: 1
     /// if so, 0 otherwise.
+    ///
+    /// Baryon: zero and unused on the Baryon networks, which have no
+    /// lustration.
     pub resets_lustration_status: BFieldElement,
 
     /// Bar for proving complexity that the composer must pass when

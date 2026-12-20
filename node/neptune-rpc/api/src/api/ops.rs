@@ -1,3 +1,6 @@
+// Modified by the Baryon project, 2026: the Chain namespace has
+// `emissionStatus` (docs/design/emission.md, 5.4).
+
 use neptune_rpc_macros::Router;
 use neptune_rpc_macros::Routes;
 use serde::Deserialize;
@@ -87,6 +90,9 @@ pub enum RpcMethods {
 
     #[namespace(Namespace::Chain)]
     TipAnnouncements,
+
+    #[namespace(Namespace::Chain)]
+    EmissionStatus,
 
     #[namespace(Namespace::Archival)]
     GetBlockDigest,
